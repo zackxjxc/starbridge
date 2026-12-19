@@ -21,6 +21,7 @@
     authTouchedUser: false,
     errorSource: '',
     busy: false,
+    pinging: false,
     editingPeer: null,
     editDraft: { display_name: '', note: '', ssh_user: '', direct_only: false },
     menuOpen: false,
@@ -41,7 +42,9 @@
       client_logout: ['POST', '/api/logout', {}],
       client_update_profile: ['POST', '/api/devices/profile', payload && payload.form],
       client_delete_device: ['POST', '/api/devices/delete', payload && payload.form],
+      client_ping_peers: ['POST', '/api/devices/ping', {}],
       client_open_ssh: ['POST', '/api/ssh/open', payload && payload.form],
+      client_ssh_command: ['POST', '/api/ssh/command', payload && payload.form],
       client_mcp_config: ['GET', '/api/mcp-config'],
       client_open_logs_dir: ['POST', '/api/logs/open', {}],
     };
@@ -103,6 +106,23 @@
     if (state === 'reconnecting') return ['badge-bad', t('异常重连中')];
     if (state === 'connecting') return ['badge-warn', t('正在连接…')];
     return ['badge-warn', t('未连接')];
+  }
+
+  function peerModeBadge(peer) {
+    if (!peer.online || peer.connection_mode === 'offline') {
+      return ['tag', t('离线')];
+    }
+    const fmt = (label) => (typeof peer.latency_ms === 'number' ? `${label} · ${peer.latency_ms} ms` : label);
+    if (peer.connection_mode === 'lan_direct') {
+      return ['tag tag-lan', fmt(t('内网直连'))];
+    }
+    if (peer.connection_mode === 'wan_direct' || peer.connection_mode === 'direct') {
+      return ['tag tag-wan', fmt(t('公网直连'))];
+    }
+    if (peer.connection_mode === 'relay') {
+      return ['tag tag-relay', fmt(t('中转'))];
+    }
+    return ['tag tag-standby', t('在线 · 待命')];
   }
 
   function renderHeader() {
@@ -214,11 +234,12 @@
     const errText = (ui.errorSource || s.last_error) ? i18n.message(ui.errorSource || s.last_error) : '';
     const editingSelf = ui.editingPeer === selfDev.peer_name;
 
+    const hasOnlinePeers = s.peers.some((p) => p.online);
     const peersHtml = s.peers.length === 0
       ? `<div class="empty-state">${esc(t('暂无其他设备，在另一台电脑登录同一账号即可互连'))}</div>`
       : s.peers.map((peer) => {
           const isEditing = ui.editingPeer === peer.peer_name;
-          const modeText = !peer.online ? t('离线') : (peer.connection_mode === 'direct' ? t('直连') : t('中转'));
+          const [modeCls, modeText] = peerModeBadge(peer);
           const noteTrimmed = (peer.note || '').trim();
           return `<article class="peer-card ${peer.online ? '' : 'offline'}" data-peer-card="${esc(peer.peer_name)}">
             <div class="peer-main">
@@ -227,7 +248,7 @@
                   <span class="dot ${peer.online ? 'online' : ''}" aria-hidden="true"></span>
                   <span class="peer-name">${esc(peer.display_name)}</span>
                   <span class="tag">${esc(osDisplay(peer.os))}</span>
-                  <span class="tag">${esc(modeText)}</span>
+                  <span class="${modeCls}">${esc(modeText)}</span>
                 </div>
                 ${noteTrimmed ? `<p class="peer-note">${esc(noteTrimmed)}</p>` : ''}
               </div>
@@ -242,6 +263,7 @@
               </div>
               <div class="peer-buttons">
                 <button type="button" class="btn btn-sm" data-action="edit-peer" data-peer="${esc(peer.peer_name)}" title="${esc(t('编辑'))}" aria-label="${esc(t('编辑'))}">&#9998; ${esc(t('编辑'))}</button>
+                <button type="button" class="btn btn-sm" data-action="copy-ssh" data-peer="${esc(peer.peer_name)}" title="${esc(t('复制 SSH 命令'))}" aria-label="${esc(t('复制 SSH 命令'))}">${esc(t('复制 SSH 命令'))}</button>
                 <button type="button" class="btn btn-sm btn-primary" data-action="open-ssh" data-peer="${esc(peer.peer_name)}" ${peer.online ? '' : 'disabled'}>${esc(t('打开 SSH'))}</button>
               </div>
             </div>
@@ -263,7 +285,10 @@
             <input id="autostart-toggle" type="checkbox" data-action="toggle-autostart" ${ui.autostart ? 'checked' : ''}>
             <span>${esc(t('开机自启'))}</span>
           </label>
-          <button type="button" class="btn btn-sm" data-action="logout">${esc(t('退出登录'))}</button>
+          <div class="self-actions">
+            <button type="button" class="btn btn-sm" data-action="ping-peers" ${(!hasOnlinePeers || ui.pinging) ? 'disabled' : ''}>${esc(ui.pinging ? t('测速中…') : t('测速刷新'))}</button>
+            <button type="button" class="btn btn-sm" data-action="logout">${esc(t('退出登录'))}</button>
+          </div>
         </div>
         ${editingSelf ? renderInlineEditor(selfDev.peer_name, false) : ''}
       </section>
@@ -469,6 +494,31 @@
         ui.busy = false;
         render();
       }
+    } else if (action === 'ping-peers') {
+      if (ui.pinging) return;
+      ui.pinging = true;
+      render();
+      try {
+        const snap = await callBackend('client_ping_peers');
+        applySnapshot(snap);
+        showToast(t('已完成路径与延迟探测'));
+      } catch (err) {
+        ui.errorSource = i18n.source(err.message);
+      } finally {
+        ui.pinging = false;
+        render();
+      }
+    } else if (action === 'copy-ssh') {
+      const peerName = actionEl.dataset.peer;
+      try {
+        const res = await callBackend('client_ssh_command', { form: { peer_name: peerName } });
+        const cmd = typeof res === 'string' ? res : (res && res.command);
+        if (!cmd) throw new Error('empty ssh command');
+        await writeClipboard(cmd);
+        showToast(t('已复制 SSH 命令'));
+      } catch {
+        showToast(t('复制失败，请检查剪贴板权限'));
+      }
     } else if (action === 'open-ssh') {
       const peerName = actionEl.dataset.peer;
       try {
@@ -609,6 +659,11 @@
       render();
       if (!snap.logged_in && snap.server_url) {
         probeServerUrl(snap.server_url);
+      } else if (!hasTauri && snap.logged_in && snap.peers && snap.peers.some((p) => p.online) && document.visibilityState === 'visible') {
+        callBackend('client_ping_peers').then((nextSnap) => {
+          applySnapshot(nextSnap);
+          render();
+        }).catch(() => {});
       }
     } catch (err) {
       ui.errorSource = i18n.source(err.message);

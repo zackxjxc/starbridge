@@ -4,8 +4,9 @@
 use crate::{
     identity,
     tailscale::{
-        ParsedPeerNode, ParsedTailscaleStatus, TailscaleRuntimeInfo, query_tailscale_status,
-        read_cached_profiles, read_runtime_info, run_tailscale_ping_until_direct,
+        ParsedPeerNode, ParsedTailscaleStatus, PeerPingProbe, TailscaleRuntimeInfo,
+        query_tailscale_status, read_cached_profiles, read_ping_probes, read_runtime_info,
+        run_tailscale_ping_until_direct,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -50,6 +51,8 @@ pub struct McpPeerDevice {
     pub os: String,
     pub online: bool,
     pub connection_mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u32>,
     pub direct_only: bool,
     pub ssh_user: String,
 }
@@ -205,6 +208,15 @@ pub fn build_device_list(
     profiles: &HashMap<String, DeviceProfile>,
     status: &ParsedTailscaleStatus,
 ) -> McpDeviceList {
+    build_device_list_with_probes(runtime, profiles, status, &HashMap::new())
+}
+
+pub fn build_device_list_with_probes(
+    runtime: &TailscaleRuntimeInfo,
+    profiles: &HashMap<String, DeviceProfile>,
+    status: &ParsedTailscaleStatus,
+    probes: &HashMap<String, PeerPingProbe>,
+) -> McpDeviceList {
     let self_peer_id = status
         .self_node
         .as_ref()
@@ -238,6 +250,7 @@ pub fn build_device_list(
     for node in &status.peers {
         seen.insert(node.peer_name.clone());
         let prof = profiles.get(&node.peer_name);
+        let probe = probes.get(&node.peer_name);
         peers.push(McpPeerDevice {
             name: prof
                 .map(|p| p.display_name.clone())
@@ -247,7 +260,12 @@ pub fn build_device_list(
             peer_id: node.peer_name.clone(),
             os: node.os.clone(),
             online: node.online,
-            connection_mode: node.connection_mode().to_string(),
+            connection_mode: node.resolve_connection_mode(probe).to_string(),
+            latency_ms: if node.online {
+                probe.and_then(|p| p.latency_ms)
+            } else {
+                None
+            },
             direct_only: prof.is_some_and(|p| p.direct_only),
             ssh_user: prof
                 .map(|p| p.ssh_user.trim().to_string())
@@ -271,6 +289,7 @@ pub fn build_device_list(
             os: "unknown".into(),
             online: false,
             connection_mode: "offline".into(),
+            latency_ms: None,
             direct_only: prof.direct_only,
             ssh_user: if prof.ssh_user.trim().is_empty() {
                 default_user.clone()
@@ -608,6 +627,10 @@ pub async fn execute_ssh_command(
     let mcp_exe = locate_mcp_binary()?;
     let proxy_opt = build_proxy_command_option(&mcp_exe, explicit_data_dir);
     let ssh_bin = locate_system_ssh();
+    if let Err(err) = crate::account::ensure_system_ssh_available(&ssh_bin) {
+        tracing::error!(ssh_bin = %ssh_bin.display(), error = %err, "MCP ssh_exec 失败：系统未安装原生 ssh 客户端");
+        return Err(err);
+    }
 
     let mut cmd = Command::new(&ssh_bin);
     crate::tailscale::clear_proxy_env(&mut cmd);
@@ -785,12 +808,13 @@ pub async fn handle_jsonrpc_message(
                 "list_devices" => async {
                     let runtime = read_runtime_info(data_root).await?;
                     let profiles = read_cached_profiles(data_root).await?;
+                    let probes = read_ping_probes(data_root).await;
                     let status = query_tailscale_status(
                         Path::new(&runtime.tailscale_bin),
                         &runtime.socket_path,
                     )
                     .await?;
-                    let list = build_device_list(&runtime, &profiles, &status);
+                    let list = build_device_list_with_probes(&runtime, &profiles, &status, &probes);
                     Ok(serde_json::to_string_pretty(&list)?)
                 }
                 .await,
@@ -1012,13 +1036,23 @@ mod tests {
             pid: 1,
             updated_at: 1,
         };
-        let list = build_device_list(&rt, &profiles, &status);
+        let mut probes = HashMap::new();
+        probes.insert(
+            "win-9c4e12".into(),
+            PeerPingProbe {
+                mode: "lan_direct".into(),
+                latency_ms: Some(1),
+                probed_at: 1_800_000_000,
+            },
+        );
+        let list = build_device_list_with_probes(&rt, &profiles, &status, &probes);
         let serialized = serde_json::to_string(&list).unwrap();
         assert!(!serialized.contains("100.64."));
         assert_eq!(list.self_device.name, "家里Mac");
         assert_eq!(list.peers[0].name, "侠客喵");
         assert_eq!(list.peers[0].note, "公司内网开发机");
-        assert_eq!(list.peers[0].connection_mode, "direct");
+        assert_eq!(list.peers[0].connection_mode, "lan_direct");
+        assert_eq!(list.peers[0].latency_ms, Some(1));
         assert_eq!(list.peers[0].ssh_user, "admin");
     }
 

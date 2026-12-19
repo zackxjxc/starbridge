@@ -1,6 +1,7 @@
 use account::{
     DeleteDeviceForm, LoginForm, OpenSshForm, ProbeForm, RegisterForm, UpdateProfileForm,
-    launch_system_ssh_terminal, normalize_server_url,
+    build_single_device_ssh_command, ensure_system_ssh_available, launch_system_ssh_terminal,
+    normalize_server_url,
 };
 use axum::{
     Json, Router,
@@ -69,6 +70,8 @@ pub struct PeerDeviceView {
     pub os: String,
     pub online: bool,
     pub connection_mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u32>,
     pub direct_only: bool,
     pub ssh_user: String,
 }
@@ -101,6 +104,7 @@ struct AppInner {
     session: Option<secure_store::SavedSession>,
     allow_registration: Option<bool>,
     profiles: HashMap<String, DeviceProfile>,
+    ping_probes: HashMap<String, tailscale::PeerPingProbe>,
     live_status: Option<tailscale::ParsedTailscaleStatus>,
     network_state: String,
     last_error: Option<String>,
@@ -258,6 +262,7 @@ impl ClientApp {
             }
         }
         let profiles = tailscale::read_cached_profiles(&root).await.unwrap_or_default();
+        let ping_probes = tailscale::read_ping_probes(&root).await;
         let network_state = if session.is_some() {
             "connecting".to_string()
         } else {
@@ -282,6 +287,7 @@ impl ClientApp {
                 session,
                 allow_registration: None,
                 profiles,
+                ping_probes,
                 live_status: None,
                 network_state,
                 last_error: None,
@@ -602,6 +608,7 @@ impl ClientApp {
             for node in &live.peers {
                 seen.insert(node.peer_name.clone());
                 let prof = guard.profiles.get(&node.peer_name);
+                let probe = guard.ping_probes.get(&node.peer_name);
                 peers.push(PeerDeviceView {
                     peer_name: node.peer_name.clone(),
                     display_name: prof
@@ -611,7 +618,12 @@ impl ClientApp {
                     note: prof.map(|p| p.note.clone()).unwrap_or_default(),
                     os: node.os.clone(),
                     online: node.online,
-                    connection_mode: node.connection_mode().to_string(),
+                    connection_mode: node.resolve_connection_mode(probe).to_string(),
+                    latency_ms: if node.online {
+                        probe.and_then(|p| p.latency_ms)
+                    } else {
+                        None
+                    },
                     direct_only: prof.is_some_and(|p| p.direct_only),
                     ssh_user: prof
                         .map(|p| p.ssh_user.trim().to_string())
@@ -636,6 +648,7 @@ impl ClientApp {
                 os: "unknown".into(),
                 online: false,
                 connection_mode: "offline".into(),
+                latency_ms: None,
                 direct_only: prof.direct_only,
                 ssh_user: if prof.ssh_user.trim().is_empty() {
                     default_ssh_user.clone()
@@ -775,10 +788,12 @@ impl ClientApp {
             .await;
         }
         self.supervisor.lock().await.logout_and_cleanup().await;
+        let _ = tokio::fs::remove_file(self.root.join(tailscale::PING_PROBES_JSON_FILE)).await;
         {
             let mut guard = self.inner.write().await;
             guard.session = None;
             guard.profiles.clear();
+            guard.ping_probes.clear();
             guard.live_status = None;
             guard.bootstrapped_peers.clear();
             guard.network_state = "offline".into();
@@ -882,6 +897,10 @@ impl ClientApp {
         };
 
         let ssh_exe = mcp::locate_system_ssh();
+        if let Err(err) = ensure_system_ssh_available(&ssh_exe) {
+            tracing::error!(ssh_exe = %ssh_exe.display(), error = %err, "打开 SSH 失败：未检测到系统原生 ssh 客户端");
+            return Err(ClientError::bad_request(err.to_string()));
+        }
         let mcp_exe = mcp::locate_mcp_binary().map_err(ClientError::internal)?;
         launch_system_ssh_terminal(
             &ssh_exe,
@@ -891,7 +910,106 @@ impl ClientApp {
             &ssh_user,
             form.peer_name.trim(),
         )
+        .map_err(|err| {
+            tracing::error!(peer = %form.peer_name.trim(), error = %err, "唤起系统 SSH 终端失败");
+            ClientError::bad_request(err.to_string())
+        })
+    }
+
+    /// 生成连接单台远端设备的 SSH 命令行（供单设备行「复制 SSH 命令」按钮使用）。
+    pub async fn ssh_command(&self, form: OpenSshForm) -> Result<String, ClientError> {
+        let ssh_user = {
+            let guard = self.inner.read().await;
+            if guard.session.is_none() {
+                return Err(ClientError::unauthorized("请先登录账号"));
+            }
+            let prof = guard.profiles.get(form.peer_name.trim());
+            form.ssh_user
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    prof.map(|p| p.ssh_user.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(identity::current_ssh_user)
+        };
+        let mcp_exe = mcp::locate_mcp_binary().map_err(ClientError::internal)?;
+        build_single_device_ssh_command(
+            &mcp_exe,
+            self.explicit_data_dir.as_deref(),
+            &ssh_user,
+            form.peer_name.trim(),
+        )
         .map_err(|err| ClientError::bad_request(err.to_string()))
+    }
+
+    /// 按需并发对当前所有在线对端执行一次单包 `tailscale ping --c=1 --timeout=2s`，
+    /// 严守后台藏托盘时 0 穿透包原则（仅在打开/恢复主窗口或点击「测速刷新」时调用）。
+    pub async fn probe_online_peers(&self) -> ClientSnapshot {
+        let targets: Vec<(String, std::net::Ipv4Addr)> = {
+            let guard = self.inner.read().await;
+            if guard.session.is_none() || guard.network_state != "connected" {
+                return self.snapshot().await;
+            }
+            guard
+                .live_status
+                .as_ref()
+                .map(|status| {
+                    status
+                        .peers
+                        .iter()
+                        .filter(|p| p.online)
+                        .filter_map(|p| p.ipv4.map(|ip| (p.peer_name.clone(), ip)))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        if targets.is_empty() {
+            return self.snapshot().await;
+        }
+
+        let runtime = match tailscale::read_runtime_info(&self.root).await {
+            Ok(rt) => rt,
+            Err(_) => return self.snapshot().await,
+        };
+        let tailscale_bin = PathBuf::from(&runtime.tailscale_bin);
+        let socket_path = runtime.socket_path.clone();
+
+        let mut join_set = tokio::task::JoinSet::new();
+        for (peer_name, ip) in targets {
+            let bin = tailscale_bin.clone();
+            let sock = socket_path.clone();
+            join_set.spawn(async move {
+                let probe = tailscale::run_tailscale_ping(&bin, &sock, ip).await;
+                (peer_name, probe)
+            });
+        }
+
+        let mut updates = HashMap::new();
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok((peer_name, Some(probe))) = joined {
+                updates.insert(peer_name, probe);
+            }
+        }
+
+        let refreshed_status = tailscale::query_tailscale_status(&tailscale_bin, &socket_path)
+            .await
+            .ok();
+
+        let persisted = {
+            let mut guard = self.inner.write().await;
+            for (peer_name, probe) in updates {
+                guard.ping_probes.insert(peer_name, probe);
+            }
+            if let Some(status) = refreshed_status {
+                guard.live_status = Some(status);
+            }
+            guard.ping_probes.clone()
+        };
+        let _ = tailscale::write_ping_probes(&self.root, &persisted).await;
+        self.snapshot().await
     }
 
     pub fn open_logs_dir(&self) -> Result<(), ClientError> {
@@ -1009,12 +1127,28 @@ impl ClientApp {
                 ),
             )
             .route(
+                "/api/devices/ping",
+                post(|State(app): State<ClientApp>| async move {
+                    Json(app.probe_online_peers().await)
+                }),
+            )
+            .route(
                 "/api/ssh/open",
                 post(
                     |State(app): State<ClientApp>, Json(form): Json<OpenSshForm>| async move {
                         app.open_ssh(form)
                             .await
                             .map(|()| Json(serde_json::json!({ "ok": true })))
+                    },
+                ),
+            )
+            .route(
+                "/api/ssh/command",
+                post(
+                    |State(app): State<ClientApp>, Json(form): Json<OpenSshForm>| async move {
+                        app.ssh_command(form)
+                            .await
+                            .map(|command| Json(serde_json::json!({ "command": command })))
                     },
                 ),
             )

@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use starbridge_protocol::{DeviceProfile, now_unix};
 use std::{
     collections::HashMap,
-    net::Ipv4Addr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -19,6 +19,14 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub const RUNTIME_JSON_FILE: &str = "runtime.json";
 pub const DEVICE_PROFILES_JSON_FILE: &str = "device-profiles.json";
+pub const PING_PROBES_JSON_FILE: &str = "ping-probes.json";
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PeerPingProbe {
+    pub mode: String,
+    pub latency_ms: Option<u32>,
+    pub probed_at: u64,
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TailscaleRuntimeInfo {
@@ -85,19 +93,84 @@ pub struct ParsedPeerNode {
     pub ipv4: Option<Ipv4Addr>,
 }
 
+/// 判断 IP 是否属于私网或本地网段（用于区分内网直连 lan_direct 与公网直连 wan_direct）。
+pub fn is_private_or_local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 10
+                || (a == 172 && (16..=31).contains(&b))
+                || (a == 192 && b == 168)
+                || a == 127
+                || (a == 169 && b == 254)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_private_or_local_ip(IpAddr::V4(mapped));
+            }
+            let first = v6.segments()[0];
+            v6.is_loopback()
+                || (first & 0xfe00) == 0xfc00
+                || (first & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// 从 `ip:port`、`[ipv6]:port` 或裸 IP 文本中提取 IP 地址。
+pub fn extract_ip_from_addr(raw: &str) -> Option<IpAddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        return Some(sock.ip());
+    }
+    trimmed
+        .trim_matches(|c| c == '[' || c == ']')
+        .parse::<IpAddr>()
+        .ok()
+}
+
+/// 根据 CurAddr / 直连端点文本区分内网直连（lan_direct）或公网直连（wan_direct）。
+pub fn classify_cur_addr(raw: &str) -> Option<&'static str> {
+    let ip = extract_ip_from_addr(raw)?;
+    if is_private_or_local_ip(ip) {
+        Some("lan_direct")
+    } else {
+        Some("wan_direct")
+    }
+}
+
+pub fn is_direct_mode(mode: &str) -> bool {
+    matches!(mode, "lan_direct" | "wan_direct" | "direct")
+}
+
 impl ParsedPeerNode {
     pub fn is_direct(&self) -> bool {
         !self.cur_addr.trim().is_empty()
     }
 
     pub fn connection_mode(&self) -> &'static str {
+        self.resolve_connection_mode(None)
+    }
+
+    /// 结合当前实时状态与最近一次按需 Ping 探测结果，判定细分连接路径。
+    pub fn resolve_connection_mode(&self, probe: Option<&PeerPingProbe>) -> &'static str {
         if !self.online {
-            "offline"
-        } else if self.is_direct() {
-            "direct"
-        } else {
-            "relay"
+            return "offline";
         }
+        if !self.cur_addr.trim().is_empty() {
+            return classify_cur_addr(&self.cur_addr).unwrap_or("wan_direct");
+        }
+        if let Some(p) = probe {
+            return match p.mode.as_str() {
+                "lan_direct" => "lan_direct",
+                "wan_direct" => "wan_direct",
+                "relay" => "relay",
+                _ => "standby",
+            };
+        }
+        "standby"
     }
 }
 
@@ -356,6 +429,112 @@ pub async fn read_cached_profiles(root: &Path) -> anyhow::Result<HashMap<String,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
         Err(err) => Err(err.into()),
     }
+}
+
+pub async fn write_ping_probes(
+    root: &Path,
+    probes: &HashMap<String, PeerPingProbe>,
+) -> anyhow::Result<()> {
+    let bytes = serde_json::to_vec_pretty(probes)?;
+    secure_store::write_private(&root.join(PING_PROBES_JSON_FILE), &bytes).await
+}
+
+pub async fn read_ping_probes(root: &Path) -> HashMap<String, PeerPingProbe> {
+    let path = root.join(PING_PROBES_JSON_FILE);
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Err(_) => HashMap::new(),
+    }
+}
+
+fn parse_duration_ms(token: &str) -> Option<u32> {
+    let clean = token.trim().trim_end_matches(|c: char| matches!(c, ',' | '.' | ';'));
+    if let Some(num) = clean.strip_suffix("ms") {
+        let v: f64 = num.trim().parse().ok()?;
+        if !v.is_finite() || v < 0.0 {
+            return None;
+        }
+        return Some(v.round().max(1.0) as u32);
+    }
+    for suffix in ["µs", "μs", "us"] {
+        if let Some(num) = clean.strip_suffix(suffix) {
+            let v: f64 = num.trim().parse().ok()?;
+            if !v.is_finite() || v < 0.0 {
+                return None;
+            }
+            return Some((v / 1000.0).round().max(1.0) as u32);
+        }
+    }
+    if let Some(num) = clean.strip_suffix("ns") {
+        let v: f64 = num.trim().parse().ok()?;
+        if !v.is_finite() || v < 0.0 {
+            return None;
+        }
+        return Some(1);
+    }
+    if let Some(num) = clean.strip_suffix('s') {
+        let v: f64 = num.trim().parse().ok()?;
+        if !v.is_finite() || v < 0.0 {
+            return None;
+        }
+        return Some((v * 1000.0).round().max(1.0) as u32);
+    }
+    None
+}
+
+/// 解析 `tailscale ping --c=1 --timeout=2s <ip>` 的输出，提取实际路径与毫秒延迟。
+pub fn parse_tailscale_ping_output(text: &str) -> Option<(String, Option<u32>)> {
+    let mut parsed: Option<(String, Option<u32>)> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.contains("pong from ") {
+            continue;
+        }
+        let after_via = trimmed.split(" via ").nth(1)?;
+        let via_token = after_via.split_whitespace().next().unwrap_or("").trim();
+        let mode = if via_token.to_ascii_uppercase().starts_with("DERP") {
+            "relay".to_string()
+        } else if let Some(direct_mode) = classify_cur_addr(via_token) {
+            direct_mode.to_string()
+        } else {
+            continue;
+        };
+        let latency_ms = after_via
+            .rsplit(" in ")
+            .next()
+            .and_then(|tail| tail.split_whitespace().next())
+            .and_then(parse_duration_ms);
+        parsed = Some((mode, latency_ms));
+    }
+    parsed
+}
+
+/// 按需对单个对端执行一次单包 `tailscale ping --c=1 --timeout=2s`，绝不在后台托盘定时调用。
+pub async fn run_tailscale_ping(
+    tailscale_bin: &Path,
+    socket_path: &str,
+    target_ip: Ipv4Addr,
+) -> Option<PeerPingProbe> {
+    let mut cmd = configure_cli_command(tailscale_bin, socket_path);
+    cmd.arg("ping")
+        .arg("--c=1")
+        .arg("--timeout=2s")
+        .arg(target_ip.to_string());
+    let output = tokio::time::timeout(Duration::from_secs(4), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (mode, latency_ms) = parse_tailscale_ping_output(&combined)?;
+    Some(PeerPingProbe {
+        mode,
+        latency_ms,
+        probed_at: now_unix(),
+    })
 }
 
 fn configure_cli_command(tailscale_bin: &Path, socket_path: &str) -> Command {
@@ -785,13 +964,87 @@ mod tests {
 
         assert_eq!(active.peers.len(), 2);
         let linux_peer = active.peers.iter().find(|p| p.peer_name == "linux-box").unwrap();
-        assert_eq!(linux_peer.connection_mode(), "relay");
+        assert_eq!(linux_peer.connection_mode(), "standby");
         assert!(!linux_peer.is_direct());
+        let relay_probe = PeerPingProbe {
+            mode: "relay".into(),
+            latency_ms: Some(48),
+            probed_at: 1_800_000_000,
+        };
+        assert_eq!(linux_peer.resolve_connection_mode(Some(&relay_probe)), "relay");
 
         let win_peer = active.peers.iter().find(|p| p.peer_name == "win-9c4e12").unwrap();
-        assert_eq!(win_peer.connection_mode(), "direct");
+        assert_eq!(win_peer.connection_mode(), "lan_direct");
         assert!(win_peer.is_direct());
         assert_eq!(win_peer.ipv4, Some(Ipv4Addr::new(100, 64, 0, 2)));
+    }
+
+    #[test]
+    fn classify_cur_addr_distinguishes_private_and_public_ips() {
+        // IPv4 private / local ranges -> lan_direct
+        for addr in [
+            "10.0.0.5:41641",
+            "172.16.0.1:41641",
+            "172.31.255.254:41641",
+            "192.168.1.25:41641",
+            "127.0.0.1:41641",
+            "169.254.10.20:41641",
+        ] {
+            assert_eq!(classify_cur_addr(addr), Some("lan_direct"), "addr={addr}");
+        }
+        // IPv6 local ranges -> lan_direct
+        for addr in [
+            "[::1]:41641",
+            "[fc00::1]:41641",
+            "[fd12:3456::1]:41641",
+            "[fe80::1]:41641",
+        ] {
+            assert_eq!(classify_cur_addr(addr), Some("lan_direct"), "addr={addr}");
+        }
+        // Public IPv4 / IPv6 -> wan_direct
+        for addr in [
+            "172.15.0.1:41641",
+            "172.32.0.1:41641",
+            "203.0.113.8:41641",
+            "1.1.1.1:41641",
+            "[2001:4860:4860::8888]:41641",
+        ] {
+            assert_eq!(classify_cur_addr(addr), Some("wan_direct"), "addr={addr}");
+        }
+        assert_eq!(classify_cur_addr(""), None);
+        assert_eq!(classify_cur_addr("not-an-ip"), None);
+    }
+
+    #[test]
+    fn parse_tailscale_ping_output_extracts_mode_and_rounded_ms() {
+        assert_eq!(
+            parse_tailscale_ping_output(
+                "pong from win-box (100.64.0.2) via 192.168.1.5:41641 in 0.42ms"
+            ),
+            Some(("lan_direct".into(), Some(1)))
+        );
+        assert_eq!(
+            parse_tailscale_ping_output(
+                "pong from office-pc (100.64.0.3) via 203.0.113.8:41641 in 23.4ms"
+            ),
+            Some(("wan_direct".into(), Some(23)))
+        );
+        assert_eq!(
+            parse_tailscale_ping_output(
+                "pong from remote-mac (100.64.0.4) via DERP(sin) in 48.6ms"
+            ),
+            Some(("relay".into(), Some(49)))
+        );
+        assert_eq!(
+            parse_tailscale_ping_output(
+                "pong from lan-mac (100.64.0.5) via [fe80::1]:41641 in 420µs"
+            ),
+            Some(("lan_direct".into(), Some(1)))
+        );
+        assert_eq!(
+            parse_tailscale_ping_output("timed out waiting for pong"),
+            None
+        );
     }
 
     #[tokio::test]

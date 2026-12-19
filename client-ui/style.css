@@ -280,6 +280,11 @@ h1, h2, p { margin: 0; }
   font-size: 12px;
   color: var(--dim);
 }
+.self-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
 
 .toggle-label {
   display: inline-flex;
@@ -357,6 +362,28 @@ h1, h2, p { margin: 0; }
   background: var(--soft);
   color: var(--dim);
   font-size: 11px;
+  white-space: nowrap;
+}
+.tag-lan {
+  background: var(--good-bg);
+  border-color: transparent;
+  color: var(--good);
+  font-weight: 500;
+}
+.tag-wan {
+  background: var(--good-bg);
+  border-color: transparent;
+  color: var(--good);
+}
+.tag-relay {
+  background: var(--warn-bg);
+  border-color: transparent;
+  color: var(--warn);
+}
+.tag-standby {
+  background: var(--soft);
+  border-color: var(--line);
+  color: var(--dim);
 }
 .peer-note {
   margin-top: 3px;

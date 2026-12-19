@@ -107,6 +107,13 @@ fn hide_main_to_tray(handle: &tauri::AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+fn trigger_on_demand_ping(handle: &tauri::AppHandle) {
+    let app = handle.state::<ClientApp>().inner().clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = app.probe_online_peers().await;
+    });
+}
+
 fn restore_main(handle: &tauri::AppHandle) -> tauri::Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -118,6 +125,7 @@ fn restore_main(handle: &tauri::AppHandle) -> tauri::Result<()> {
         window.unminimize()?;
         window.set_focus()?;
     }
+    trigger_on_demand_ping(handle);
     Ok(())
 }
 
@@ -318,11 +326,24 @@ async fn client_delete_device(
 }
 
 #[tauri::command]
+async fn client_ping_peers(app: tauri::State<'_, ClientApp>) -> Result<ClientSnapshot, String> {
+    Ok(app.probe_online_peers().await)
+}
+
+#[tauri::command]
 async fn client_open_ssh(
     app: tauri::State<'_, ClientApp>,
     form: OpenSshForm,
 ) -> Result<(), String> {
     app.open_ssh(form).await.map_err(|e| e.message)
+}
+
+#[tauri::command]
+async fn client_ssh_command(
+    app: tauri::State<'_, ClientApp>,
+    form: OpenSshForm,
+) -> Result<String, String> {
+    app.ssh_command(form).await.map_err(|e| e.message)
 }
 
 #[tauri::command]
@@ -357,7 +378,9 @@ pub fn run(app: ClientApp, root: PathBuf, minimized: bool) -> anyhow::Result<()>
             client_logout,
             client_update_profile,
             client_delete_device,
+            client_ping_peers,
             client_open_ssh,
+            client_ssh_command,
             client_mcp_config,
             client_open_logs_dir,
         ])
@@ -417,6 +440,9 @@ pub fn run(app: ClientApp, root: PathBuf, minimized: bool) -> anyhow::Result<()>
         );
 
     window.build()?;
+    if !start_hidden {
+        trigger_on_demand_ping(desktop.handle());
+    }
 
     desktop.run(move |handle, event| match event {
         RunEvent::WindowEvent {

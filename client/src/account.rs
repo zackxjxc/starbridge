@@ -1,6 +1,6 @@
 //! Account forms, server URL normalization, and cross-platform SSH terminal launcher helpers.
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ProbeForm {
@@ -75,6 +75,41 @@ pub fn validate_ssh_user_token(ssh_user: &str) -> anyhow::Result<String> {
         "SSH 用户名包含不安全的特殊字符"
     );
     Ok(trimmed.to_string())
+}
+
+pub fn build_single_device_ssh_command(
+    mcp_exe: &Path,
+    custom_data_dir: Option<&Path>,
+    ssh_user: &str,
+    peer_name: &str,
+) -> anyhow::Result<String> {
+    let clean_user = validate_ssh_user_token(ssh_user)?;
+    let clean_peer = crate::identity::sanitize_peer_name(peer_name)
+        .ok_or_else(|| anyhow::anyhow!("无效的目标节点标识: {peer_name}"))?;
+    let proxy_opt = crate::mcp::build_proxy_command_option(mcp_exe, custom_data_dir);
+    let quoted_proxy = format!("'{}'", proxy_opt.replace('\'', "'\\''"));
+    Ok(format!("ssh -o {quoted_proxy} {clean_user}@{clean_peer}"))
+}
+
+/// 检查系统原生 `ssh` 可执行文件是否存在（仅在用户发起 SSH/MCP 调用时按需检查，绝不常驻自检）。
+pub fn ensure_system_ssh_available(ssh_exe: &Path) -> anyhow::Result<PathBuf> {
+    if ssh_exe.components().count() > 1 {
+        if ssh_exe.is_file() {
+            return Ok(ssh_exe.to_path_buf());
+        }
+    } else if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(ssh_exe);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    anyhow::bail!(
+        "未在系统中找到原生 ssh 客户端程序（{}），请先安装 OpenSSH Client 后重试 / Native ssh client executable was not found ({}); please install OpenSSH Client and retry",
+        ssh_exe.display(),
+        ssh_exe.display()
+    )
 }
 
 pub fn build_powershell_ssh_command(
@@ -250,5 +285,36 @@ mod tests {
 
         assert!(validate_ssh_user_token("zack_01").is_ok());
         assert!(validate_ssh_user_token("bad;rm").is_err());
+    }
+
+    #[test]
+    fn single_device_ssh_command_formats_and_validates_inputs() {
+        let mcp = Path::new("/Applications/StarBridge.app/Contents/MacOS/starbridge-mcp");
+        let cmd = build_single_device_ssh_command(mcp, None, "zack", "mac-3a7f08").unwrap();
+        assert_eq!(
+            cmd,
+            "ssh -o 'ProxyCommand=\"/Applications/StarBridge.app/Contents/MacOS/starbridge-mcp\" proxy %h %p' zack@mac-3a7f08"
+        );
+
+        let with_dir = build_single_device_ssh_command(
+            Path::new(r"C:\Program Files\StarBridge\starbridge-mcp.exe"),
+            Some(Path::new(r"E:\tmp\node-a")),
+            "alice",
+            "win-01",
+        )
+        .unwrap();
+        assert!(with_dir.starts_with("ssh -o 'ProxyCommand="));
+        assert!(with_dir.contains("--data-dir"));
+        assert!(with_dir.ends_with(" alice@win-01"));
+
+        assert!(build_single_device_ssh_command(mcp, None, "bad;user", "win-01").is_err());
+        assert!(build_single_device_ssh_command(mcp, None, "zack", "///").is_err());
+    }
+
+    #[test]
+    fn ensure_system_ssh_available_reports_missing_binary() {
+        let missing = Path::new("/nonexistent/starbridge/missing-ssh-binary");
+        let err = ensure_system_ssh_available(missing).unwrap_err().to_string();
+        assert!(err.contains("OpenSSH Client"));
     }
 }
