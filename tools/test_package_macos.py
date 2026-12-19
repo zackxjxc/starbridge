@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
+import fetch_runtime
 from fetch_runtime import load_toml
 import package_macos
 
@@ -119,6 +120,65 @@ class MacPackageTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "来源包缺失或 SHA-256"):
             self.package()
         self.assertFalse(self.output.exists())
+
+    def test_fetch_runtime_skips_safe_internal_symlink_in_tailscale_source_tarball(self):
+        archive = self.cache / "v1.106.6.tar.gz"
+        with tarfile.open(archive, "w:gz") as bundle:
+            for rel_path, content in (
+                ("tailscale-1.106.6/go.mod", b"module tailscale.com\n"),
+                ("tailscale-1.106.6/LICENSE", b"BSD-3-Clause\n"),
+                ("tailscale-1.106.6/.gitignore", b"*.out\n"),
+            ):
+                info = tarfile.TarInfo(rel_path)
+                info.size = len(content)
+                bundle.addfile(info, io.BytesIO(content))
+            symlink = tarfile.TarInfo("tailscale-1.106.6/.stignore")
+            symlink.type = tarfile.SYMTYPE
+            symlink.linkname = ".gitignore"
+            bundle.addfile(symlink)
+
+        artifact = {
+            "name": "tailscale",
+            "version": "1.106.6",
+            "platform": "darwin-arm64",
+            "build": "tailscale-go",
+            "url": "https://example.test/v1.106.6.tar.gz",
+            "sha256": fetch_runtime.sha256(archive),
+        }
+        out_dir = self.root / "fetched-runtime"
+
+        def fake_build(unpacked: Path, version: str) -> Path:
+            self.assertFalse((unpacked / "tailscale-1.106.6" / ".stignore").exists())
+            built = unpacked / "go_built"
+            built.mkdir(parents=True, exist_ok=True)
+            (built / "tailscaled").write_bytes(b"fake-tailscaled")
+            (built / "tailscale").write_bytes(b"fake-tailscale")
+            return built
+
+        with patch.object(fetch_runtime, "build_tailscale_go", side_effect=fake_build):
+            record = fetch_runtime.fetch(artifact, self.cache, out_dir)
+
+        self.assertEqual(record["files"], ["tailscale", "tailscaled"])
+        self.assertEqual((out_dir / "LICENSE").read_bytes(), b"BSD-3-Clause\n")
+
+    def test_fetch_runtime_rejects_escaping_symlink_in_source_tarball(self):
+        archive = self.cache / "v1.106.6-bad.tar.gz"
+        with tarfile.open(archive, "w:gz") as bundle:
+            symlink = tarfile.TarInfo("tailscale-1.106.6/escape")
+            symlink.type = tarfile.SYMTYPE
+            symlink.linkname = "../../etc/passwd"
+            bundle.addfile(symlink)
+
+        artifact = {
+            "name": "tailscale",
+            "version": "1.106.6",
+            "platform": "darwin-arm64",
+            "build": "tailscale-go",
+            "url": "https://example.test/v1.106.6-bad.tar.gz",
+            "sha256": fetch_runtime.sha256(archive),
+        }
+        with self.assertRaisesRegex(SystemExit, "归档包含不允许的链接项"):
+            fetch_runtime.fetch(artifact, self.cache, self.root / "fetched-bad")
 
 
 if __name__ == "__main__":

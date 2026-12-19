@@ -180,6 +180,7 @@ def resolve_tailscale_license(search_root: Path, version: str) -> bytes:
     for candidate_name in ("LICENSE", "LICENSE.txt", "NOTICE.txt"):
         matches = [p for p in search_root.rglob(candidate_name) if p.is_file() and p.stat().st_size > 0]
         if matches:
+            matches.sort(key=lambda p: len(p.parts))
             return matches[0].read_bytes()
     notice = (
         f"Tailscale {version}\n"
@@ -217,16 +218,25 @@ def fetch(artifact: dict[str, str], cache: Path, output: Path) -> dict[str, str]
             expected_bins = ("tailscaled.exe", "tailscale.exe", "tailscaled", "tailscale")
         elif tarfile.is_tarfile(archive):
             with tarfile.open(archive) as bundle:
+                safe_members: list[tarfile.TarInfo] = []
+                unpacked_root = unpacked.resolve()
                 for member in bundle.getmembers():
                     destination = (unpacked / member.name).resolve()
-                    if not destination.is_relative_to(unpacked.resolve()):
+                    if not destination.is_relative_to(unpacked_root):
                         raise SystemExit(f"归档路径越界: {member.name}")
                     if member.issym() or member.islnk():
+                        # 仅允许源码构建归档（如官方 Tailscale 的 .stignore -> .gitignore）中的内部相对符号链接，并跳过不解压
+                        target = Path(member.linkname)
+                        if build_mode == "tailscale-go" and member.issym() and not target.is_absolute():
+                            resolved_target = (destination.parent / target).resolve()
+                            if resolved_target.is_relative_to(unpacked_root):
+                                continue
                         raise SystemExit(f"归档包含不允许的链接项: {member.name}")
+                    safe_members.append(member)
                 if "filter" in inspect.signature(bundle.extractall).parameters:
-                    bundle.extractall(unpacked, filter="data")
+                    bundle.extractall(unpacked, members=safe_members, filter="data")
                 else:
-                    bundle.extractall(unpacked)
+                    bundle.extractall(unpacked, members=safe_members)
             if build_mode == "tailscale-go":
                 search_root = build_tailscale_go(unpacked, artifact["version"])
                 expected_bins = ("tailscaled", "tailscale")
