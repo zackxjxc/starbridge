@@ -1,6 +1,6 @@
 //! User-space isolated `tailscaled` daemon management, `runtime.json` sharing,
 //! `tailscale status --json` parsing, and logout cleanup.
-use crate::{identity, process::ProcessJob, secure_store};
+use crate::{identity, logging, process::ProcessJob, secure_store};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use starbridge_protocol::{DeviceProfile, now_unix};
@@ -296,10 +296,33 @@ pub fn locate_tailscale_binaries(data_root: &Path) -> anyhow::Result<TailscaleBi
     )
 }
 
+pub const PREFERRED_SOCKS_PORT_START: u16 = 18555;
+pub const PREFERRED_SOCKS_PORT_END: u16 = 18655;
+
 pub fn allocate_loopback_port() -> anyhow::Result<u16> {
+    for port in PREFERRED_SOCKS_PORT_START..=PREFERRED_SOCKS_PORT_END {
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return Ok(port);
+        }
+    }
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
     Ok(port)
+}
+
+/// 显式屏蔽本机系统/翻墙代理环境变量，避免自建 Headscale/DERP 或子命令绕行本地代理。
+pub fn clear_proxy_env(cmd: &mut Command) {
+    for key in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd.env("NO_PROXY", "*").env("no_proxy", "*");
 }
 
 pub async fn write_runtime_info(root: &Path, info: &TailscaleRuntimeInfo) -> anyhow::Result<()> {
@@ -337,6 +360,7 @@ pub async fn read_cached_profiles(root: &Path) -> anyhow::Result<HashMap<String,
 
 fn configure_cli_command(tailscale_bin: &Path, socket_path: &str) -> Command {
     let mut cmd = Command::new(tailscale_bin);
+    clear_proxy_env(&mut cmd);
     cmd.arg(format!("--socket={socket_path}"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -418,6 +442,7 @@ pub struct TailscaleSupervisor {
     paths: IsolatedPaths,
     job: Arc<ProcessJob>,
     child: Option<Child>,
+    watch_ipn: Option<Child>,
     runtime_info: Option<TailscaleRuntimeInfo>,
     backoff_secs: u64,
     next_restart_after: u64,
@@ -431,6 +456,7 @@ impl TailscaleSupervisor {
             paths,
             job,
             child: None,
+            watch_ipn: None,
             runtime_info: None,
             backoff_secs: 1,
             next_restart_after: 0,
@@ -443,6 +469,57 @@ impl TailscaleSupervisor {
 
     pub fn runtime_info(&self) -> Option<&TailscaleRuntimeInfo> {
         self.runtime_info.as_ref()
+    }
+
+    /// Windows 下维护一个静默的 `tailscale debug watch-ipn` 保活订阅进程，
+    /// 防止 `tailscale up` 退出后 `tailscaled.exe` 在无活跃 IPN 客户端时自动退回 `NoState`。
+    #[cfg(windows)]
+    fn ensure_watch_ipn(&mut self, tailscale_bin: &Path) {
+        if let Some(child) = self.watch_ipn.as_mut() {
+            match child.try_wait() {
+                Ok(None) => return,
+                Ok(Some(status)) => {
+                    tracing::warn!(?status, "watch-ipn 保活子进程意外退出，正在重新拉起");
+                    self.watch_ipn = None;
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "检查 watch-ipn 保活子进程状态失败，正在重新拉起");
+                    self.watch_ipn = None;
+                }
+            }
+        }
+        let mut cmd = Command::new(tailscale_bin);
+        clear_proxy_env(&mut cmd);
+        cmd.arg(format!("--socket={}", self.paths.socket_path))
+            .arg("debug")
+            .arg("watch-ipn")
+            .arg("--peer-changes=false")
+            .arg("--peer-patches=false")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .creation_flags(CREATE_NO_WINDOW);
+        match cmd.spawn() {
+            Ok(child) => {
+                let _ = self.job.attach(&child);
+                tracing::info!(pid = child.id().unwrap_or(0), "已拉起 Windows watch-ipn 保活进程");
+                self.watch_ipn = Some(child);
+            }
+            Err(err) => {
+                tracing::warn!(%err, "拉起 Windows watch-ipn 保活进程失败");
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn ensure_watch_ipn(&mut self, _tailscale_bin: &Path) {}
+
+    async fn stop_watch_ipn(&mut self) {
+        if let Some(mut watch) = self.watch_ipn.take() {
+            let _ = watch.kill().await;
+            let _ = watch.wait().await;
+        }
     }
 
     /// Ensure `tailscaled` is alive; spawn (or respawn with exponential backoff) if exited,
@@ -458,17 +535,25 @@ impl TailscaleSupervisor {
                             write_runtime_info(&self.root, &info).await?;
                             self.runtime_info = Some(info.clone());
                         }
+                        self.ensure_watch_ipn(Path::new(&info.tailscale_bin));
                         self.backoff_secs = 1;
                         return Ok(info);
                     }
                 }
                 Ok(Some(status)) => {
-                    tracing::warn!(?status, "tailscaled 意外退出，准备按退避策略拉起");
+                    let tail = logging::read_log_tail(
+                        &logging::logs_dir(&self.root).join(logging::TAILSCALED_LOG_FILE),
+                        6,
+                        400,
+                    );
+                    tracing::warn!(?status, %tail, "tailscaled 意外退出，准备按退避策略拉起");
+                    self.stop_watch_ipn().await;
                     self.child = None;
                     self.runtime_info = None;
                 }
                 Err(err) => {
                     tracing::warn!(%err, "检查 tailscaled 子进程状态失败");
+                    self.stop_watch_ipn().await;
                     self.child = None;
                     self.runtime_info = None;
                 }
@@ -492,20 +577,38 @@ impl TailscaleSupervisor {
 
         let socks_port = allocate_loopback_port()?;
         let socks5_addr = format!("127.0.0.1:{socks_port}");
+        let (log_path, log_stdout, log_stderr) = match logging::open_tailscaled_log_file(&self.root) {
+            Ok((path, file)) => match file.try_clone() {
+                Ok(err_file) => (Some(path), Stdio::from(file), Stdio::from(err_file)),
+                Err(_) => (Some(path), Stdio::null(), Stdio::from(file)),
+            },
+            Err(err) => {
+                tracing::warn!(%err, "打开 tailscaled.log 失败，回退静默输出");
+                (None, Stdio::null(), Stdio::null())
+            }
+        };
 
         let mut cmd = Command::new(&bins.tailscaled);
+        clear_proxy_env(&mut cmd);
         cmd.arg("--tun=userspace-networking")
+            .arg("--port=0")
+            .arg("--no-logs-no-support")
             .arg(format!("--socks5-server={socks5_addr}"))
             .arg(format!("--statedir={}", self.paths.state_dir.display()))
             .arg(format!("--state={}", self.paths.state_file.display()))
             .arg(format!("--socket={}", self.paths.socket_path))
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(log_stdout)
+            .stderr(log_stderr)
             .kill_on_drop(true);
         #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        {
+            cmd.arg("--windows-mode=dev")
+                .arg("--syspolicy-file=")
+                .creation_flags(CREATE_NO_WINDOW);
+        }
 
+        tracing::info!(%socks5_addr, socket = %self.paths.socket_path, "正在拉起用户态 tailscaled");
         let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(err) => {
@@ -520,7 +623,14 @@ impl TailscaleSupervisor {
         for _ in 0..25 {
             if let Ok(Some(status)) = child.try_wait() {
                 self.bump_backoff();
-                anyhow::bail!("tailscaled 启动后立即退出: {status}");
+                let tail = log_path
+                    .as_deref()
+                    .map(|p| logging::read_log_tail(p, 8, 600))
+                    .unwrap_or_default();
+                if tail.is_empty() {
+                    anyhow::bail!("tailscaled 启动后立即退出: {status}");
+                }
+                anyhow::bail!("tailscaled 启动后立即退出 ({status}): {tail}");
             }
             if query_tailscale_status(&bins.tailscale, &self.paths.socket_path)
                 .await
@@ -535,7 +645,14 @@ impl TailscaleSupervisor {
             let _ = child.kill().await;
             let _ = child.wait().await;
             self.bump_backoff();
-            anyhow::bail!("等待 tailscaled IPC 就绪超时");
+            let tail = log_path
+                .as_deref()
+                .map(|p| logging::read_log_tail(p, 8, 600))
+                .unwrap_or_default();
+            if tail.is_empty() {
+                anyhow::bail!("等待 tailscaled IPC 就绪超时");
+            }
+            anyhow::bail!("等待 tailscaled IPC 就绪超时: {tail}");
         }
 
         let info = TailscaleRuntimeInfo {
@@ -549,6 +666,7 @@ impl TailscaleSupervisor {
         write_runtime_info(&self.root, &info).await?;
         self.child = Some(child);
         self.runtime_info = Some(info.clone());
+        self.ensure_watch_ipn(&bins.tailscale);
         self.backoff_secs = 1;
         self.next_restart_after = 0;
         Ok(info)
@@ -560,6 +678,7 @@ impl TailscaleSupervisor {
     }
 
     pub async fn stop(&mut self) {
+        self.stop_watch_ipn().await;
         if let Some(mut child) = self.child.take() {
             let _ = child.kill().await;
             let _ = child.wait().await;
@@ -705,5 +824,77 @@ mod tests {
         write_cached_profiles(&root, &profiles).await.unwrap();
         assert_eq!(read_cached_profiles(&root).await.unwrap(), profiles);
         tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[test]
+    fn allocate_loopback_port_prefers_high_range() {
+        let port = allocate_loopback_port().unwrap();
+        assert!(
+            (PREFERRED_SOCKS_PORT_START..=PREFERRED_SOCKS_PORT_END).contains(&port),
+            "expected port in {PREFERRED_SOCKS_PORT_START}..={PREFERRED_SOCKS_PORT_END}, got {port}"
+        );
+    }
+
+    #[tokio::test]
+    async fn real_tailscaled_supervisor_smoke_when_runtime_present() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let runtime_dir = manifest_dir
+            .parent()
+            .unwrap_or(&manifest_dir)
+            .join("state")
+            .join("runtime");
+        let daemon_name = if cfg!(windows) { "tailscaled.exe" } else { "tailscaled" };
+        let cli_name = if cfg!(windows) { "tailscale.exe" } else { "tailscale" };
+        if !runtime_dir.join(daemon_name).is_file() || !runtime_dir.join(cli_name).is_file() {
+            return;
+        }
+
+        let root = std::env::temp_dir().join(format!("starbridge-ts-smoke-{}", uuid::Uuid::new_v4()));
+        let local_rt = root.join("runtime");
+        tokio::fs::create_dir_all(&local_rt).await.unwrap();
+        tokio::fs::copy(runtime_dir.join(daemon_name), local_rt.join(daemon_name))
+            .await
+            .unwrap();
+        tokio::fs::copy(runtime_dir.join(cli_name), local_rt.join(cli_name))
+            .await
+            .unwrap();
+
+        let job = Arc::new(ProcessJob::new().unwrap());
+        let mut supervisor = TailscaleSupervisor::new(root.clone(), job);
+        let info = supervisor.ensure_running("smoke-peer").await.unwrap();
+        let port: u16 = info
+            .socks5_addr
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((PREFERRED_SOCKS_PORT_START..=PREFERRED_SOCKS_PORT_END).contains(&port));
+
+        let status = query_tailscale_status(Path::new(&info.tailscale_bin), &info.socket_path)
+            .await
+            .unwrap();
+        assert_eq!(status.backend_state, "NeedsLogin");
+
+        #[cfg(windows)]
+        {
+            let watch = supervisor
+                .watch_ipn
+                .as_mut()
+                .expect("Windows watch-ipn keepalive should be running");
+            assert!(watch.try_wait().unwrap().is_none());
+        }
+
+        let log_file = logging::logs_dir(&root).join(logging::TAILSCALED_LOG_FILE);
+        assert!(log_file.is_file());
+        assert!(
+            std::fs::metadata(&log_file).unwrap().len() > 0,
+            "tailscaled.log should contain startup logs"
+        );
+
+        supervisor.stop().await;
+        assert!(supervisor.child.is_none());
+        assert!(supervisor.watch_ipn.is_none());
+        let _ = tokio::fs::remove_dir_all(&root).await;
     }
 }

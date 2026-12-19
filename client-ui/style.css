@@ -415,6 +415,7 @@ h1, h2, p { margin: 0; }
   gap: 8px;
 }
 .bottom-hint { color: var(--dim); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bottom-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 
 #toast {
   position: fixed;

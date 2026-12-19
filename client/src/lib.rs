@@ -32,6 +32,7 @@ pub mod data_directory;
 #[cfg(feature = "desktop")]
 pub mod desktop;
 pub mod identity;
+pub mod logging;
 pub mod mcp;
 pub mod process;
 pub mod secure_store;
@@ -83,6 +84,7 @@ pub struct ClientSnapshot {
     pub network_state: String,
     pub last_error: Option<String>,
     pub local_ssh_listening: bool,
+    pub tun_fake_ip_detected: bool,
     pub self_device: SelfDeviceView,
     pub peers: Vec<PeerDeviceView>,
 }
@@ -103,6 +105,8 @@ struct AppInner {
     network_state: String,
     last_error: Option<String>,
     local_ssh_listening: bool,
+    control_url: String,
+    tun_fake_ip_detected: bool,
     bootstrapped_peers: HashSet<String>,
 }
 
@@ -174,6 +178,55 @@ pub fn probe_local_ssh_port() -> bool {
     std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
 }
 
+/// 判断 IP 是否属于代理软件 TUN Fake-IP 常用段 `198.18.0.0/15`（RFC 2544）。
+pub fn is_fake_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            octets[0] == 198 && (octets[1] & 0xfe) == 18
+        }
+        std::net::IpAddr::V6(_) => false,
+    }
+}
+
+fn extract_host_and_port(raw_url: &str) -> Option<(String, u16)> {
+    let parsed = reqwest::Url::parse(raw_url.trim()).ok()?;
+    let host = parsed.host_str()?.trim().to_string();
+    if host.is_empty()
+        || host.eq_ignore_ascii_case("localhost")
+        || host.parse::<std::net::IpAddr>().is_ok()
+    {
+        return None;
+    }
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    Some((host, port))
+}
+
+/// 轻量非阻塞检测服务器域名是否被本机代理软件 TUN (Fake-IP) 劫持。
+pub async fn detect_tun_fake_ip(urls: &[&str]) -> bool {
+    let mut checked = HashSet::new();
+    for raw in urls {
+        let Some((host, port)) = extract_host_and_port(raw) else {
+            continue;
+        };
+        if !checked.insert(host.clone()) {
+            continue;
+        }
+        if let Ok(Ok(addrs)) =
+            tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((host.as_str(), port)))
+                .await
+        {
+            for addr in addrs {
+                if is_fake_ip(addr.ip()) {
+                    tracing::warn!(%host, ip = %addr.ip(), "检测到代理软件 TUN (Fake-IP) 劫持了服务器域名");
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 impl ClientApp {
     pub async fn load(root: PathBuf) -> anyhow::Result<Self> {
         Self::load_with_explicit_dir(root, None).await
@@ -214,6 +267,7 @@ impl ClientApp {
         let job = Arc::new(process::ProcessJob::new()?);
         let supervisor = tailscale::TailscaleSupervisor::new(root.clone(), job);
         let http = reqwest::Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(12))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -232,6 +286,8 @@ impl ClientApp {
                 network_state,
                 last_error: None,
                 local_ssh_listening: true,
+                control_url: String::new(),
+                tun_fake_ip_detected: false,
                 bootstrapped_peers: HashSet::new(),
             })),
             supervisor: Arc::new(Mutex::new(supervisor)),
@@ -278,19 +334,27 @@ impl ClientApp {
     }
 
     async fn watchdog_step(&self, tick_count: u64) {
-        let (session, peer_name, already_bootstrapped) = {
+        let (session, peer_name, already_bootstrapped, control_url) = {
             let guard = self.inner.read().await;
             (
                 guard.session.clone(),
                 guard.identity.peer_name.clone(),
                 guard.bootstrapped_peers.contains(&guard.identity.peer_name),
+                guard.control_url.clone(),
             )
         };
 
         let Some(session) = session else {
             self.supervisor.lock().await.stop().await;
+            self.inner.write().await.tun_fake_ip_detected = false;
             return;
         };
+
+        if tick_count % 4 == 0 {
+            let detected =
+                detect_tun_fake_ip(&[session.server_url.as_str(), control_url.as_str()]).await;
+            self.inner.write().await.tun_fake_ip_detected = detected;
+        }
 
         // Ensure initial DeviceProfile registration & periodic profile refresh from server.
         if !already_bootstrapped {
@@ -454,9 +518,13 @@ impl ClientApp {
         }
         let boot: TailscaleBootstrapResponse = Self::parse_api_response(resp).await?;
         let _ = tailscale::write_cached_profiles(&self.root, &boot.profiles).await;
+        let detected_fake_ip =
+            detect_tun_fake_ip(&[session.server_url.as_str(), boot.control_url.as_str()]).await;
         {
             let mut guard = self.inner.write().await;
             guard.profiles = boot.profiles.clone();
+            guard.control_url = boot.control_url.clone();
+            guard.tun_fake_ip_detected = detected_fake_ip;
             guard.bootstrapped_peers.insert(peer_name.to_string());
         }
         Ok(boot)
@@ -491,6 +559,8 @@ impl ClientApp {
         guard.live_status = None;
         guard.bootstrapped_peers.clear();
         guard.network_state = "offline".into();
+        guard.control_url.clear();
+        guard.tun_fake_ip_detected = false;
         guard.last_error = Some(message.to_string());
     }
 
@@ -594,6 +664,7 @@ impl ClientApp {
             network_state: guard.network_state.clone(),
             last_error: guard.last_error.clone(),
             local_ssh_listening: guard.local_ssh_listening,
+            tun_fake_ip_detected: guard.tun_fake_ip_detected,
             self_device,
             peers,
         }
@@ -823,6 +894,10 @@ impl ClientApp {
         .map_err(|err| ClientError::bad_request(err.to_string()))
     }
 
+    pub fn open_logs_dir(&self) -> Result<(), ClientError> {
+        logging::open_logs_folder(&self.root).map_err(ClientError::internal)
+    }
+
     pub fn mcp_config(&self) -> Result<McpConfigPayload, ClientError> {
         let mcp_exe = mcp::locate_mcp_binary().unwrap_or_else(|_| {
             let name = if cfg!(windows) {
@@ -947,6 +1022,13 @@ impl ClientApp {
                 "/api/mcp-config",
                 get(|State(app): State<ClientApp>| async move { app.mcp_config().map(Json) }),
             )
+            .route(
+                "/api/logs/open",
+                post(|State(app): State<ClientApp>| async move {
+                    app.open_logs_dir()
+                        .map(|()| Json(serde_json::json!({ "ok": true })))
+                }),
+            )
             .with_state(self.clone())
     }
 
@@ -1040,5 +1122,16 @@ mod tests {
 
         app.shutdown().await;
         let _ = tokio::fs::remove_dir_all(temp).await;
+    }
+
+    #[test]
+    fn fake_ip_detection_matches_rfc2544_range_only() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+        assert!(is_fake_ip(IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))));
+        assert!(is_fake_ip(IpAddr::V4(Ipv4Addr::new(198, 19, 255, 254))));
+        assert!(!is_fake_ip(IpAddr::V4(Ipv4Addr::new(198, 17, 255, 255))));
+        assert!(!is_fake_ip(IpAddr::V4(Ipv4Addr::new(198, 20, 0, 1))));
+        assert!(!is_fake_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
+        assert!(!is_fake_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
     }
 }

@@ -415,6 +415,14 @@ pub async fn run_proxy(data_root: &Path, host: &str, port: u16) -> anyhow::Resul
     let peer = resolve_peer(host, &profiles, &status.peers)
         .ok_or_else(|| anyhow::anyhow!("组网中未找到目标设备: {host}"))?
         .clone();
+    tracing::info!(
+        target_host = %host,
+        peer = %peer.peer_name,
+        port,
+        online = peer.online,
+        mode = peer.connection_mode(),
+        "starbridge-mcp proxy 收到连接请求"
+    );
     if !peer.online {
         anyhow::bail!("目标设备「{}」当前离线", peer.peer_name);
     }
@@ -602,6 +610,7 @@ pub async fn execute_ssh_command(
     let ssh_bin = locate_system_ssh();
 
     let mut cmd = Command::new(&ssh_bin);
+    crate::tailscale::clear_proxy_env(&mut cmd);
     cmd.arg("-o")
         .arg("BatchMode=yes")
         .arg("-o")

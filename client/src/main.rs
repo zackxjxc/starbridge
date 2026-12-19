@@ -37,12 +37,6 @@ fn main() {
 }
 
 fn run() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .with_ansi(false)
-        .init();
     let args = Args::parse();
     let headless = args.headless || !cfg!(feature = "desktop");
     let explicit_dir = match &args.data_dir {
@@ -51,6 +45,7 @@ fn run() -> anyhow::Result<()> {
     };
     let instance = data_directory::prepare(args.data_dir)?;
     let root = instance.root.clone();
+    starbridge_client::logging::init_client_logging(&root);
     let runtime = tokio::runtime::Runtime::new()?;
     let app = runtime.block_on(ClientApp::load_with_explicit_dir(root.clone(), explicit_dir))?;
     let _guard = runtime.enter();

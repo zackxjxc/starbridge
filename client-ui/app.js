@@ -43,6 +43,7 @@
       client_delete_device: ['POST', '/api/devices/delete', payload && payload.form],
       client_open_ssh: ['POST', '/api/ssh/open', payload && payload.form],
       client_mcp_config: ['GET', '/api/mcp-config'],
+      client_open_logs_dir: ['POST', '/api/logs/open', {}],
     };
     if (command === 'client_get_autostart') return false;
     if (command === 'client_set_autostart') return Boolean(payload && payload.enabled);
@@ -266,12 +267,16 @@
         </div>
         ${editingSelf ? renderInlineEditor(selfDev.peer_name, false) : ''}
       </section>
+      ${s.tun_fake_ip_detected ? `<div id="fake-ip-notice" class="gentle-banner" role="status">${esc(t('检测到代理软件 TUN (Fake-IP) 劫持了服务器域名，建议在代理软件中将控制面与 Headscale 域名设为直连 (DIRECT / fake-ip-filter)'))}</div>` : ''}
       ${!s.local_ssh_listening ? `<div id="ssh-port-notice" class="gentle-banner" role="status">${esc(t('本机 SSH 服务 (22 端口) 未开启，其他设备暂无法连入本机'))}</div>` : ''}
       ${errText ? `<div class="alert" role="alert" style="margin:8px 14px 0">${esc(errText)}</div>` : ''}
       <section class="device-list">${peersHtml}</section>
       <footer class="bottom-bar">
         <span class="bottom-hint">${esc(t('供本机 AI 直连远端 SSH'))}</span>
-        <button type="button" class="btn btn-sm" data-action="copy-mcp">${esc(t('复制 MCP 配置'))}</button>
+        <div class="bottom-actions">
+          <button type="button" class="btn btn-sm" data-action="open-logs">${esc(t('查看日志'))}</button>
+          <button type="button" class="btn btn-sm" data-action="copy-mcp">${esc(t('复制 MCP 配置'))}</button>
+        </div>
       </footer>
     </main>`;
   }
@@ -470,6 +475,14 @@
         await callBackend('client_open_ssh', { form: { peer_name: peerName } });
         ui.errorSource = '';
         showToast(t('已唤起系统 SSH 终端'));
+      } catch (err) {
+        ui.errorSource = i18n.source(err.message);
+        render();
+      }
+    } else if (action === 'open-logs') {
+      try {
+        await callBackend('client_open_logs_dir');
+        showToast(t('已打开日志目录'));
       } catch (err) {
         ui.errorSource = i18n.source(err.message);
         render();

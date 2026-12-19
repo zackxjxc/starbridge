@@ -345,3 +345,9 @@ Headscale 要求 `user.name` 与节点 MagicDNS 标签符合 **RFC 1123 DNS Labe
   - 服务端包精简为纯单二进制归档（移除 `frps`）；
   - `release_metadata.py` 与 `.github/workflows/release.yml` 收敛为 3 个发布产物：`client-windows-x86_64.zip`、`client-darwin-arm64.zip`、`server-linux-arm64.tar.gz`。
 - [x] 更新 `README.md` 与 `docs/architecture.md`，运行 `cargo test --workspace` 与 `python -m unittest discover -s tools -p "test_package*.py" -v` 全绿通过。
+
+### 后续加固：复杂网络环境与本地有界滚动日志
+- [x] Windows 非管理员稳定运行加固：`tailscaled` 跨平台统一启用 `--port=0` 与 `--no-logs-no-support`，Windows 额外传入 `--windows-mode=dev` 与 `--syspolicy-file=` 并维护静默 `tailscale debug watch-ipn --peer-changes=false --peer-patches=false` 保活子进程；本地 SOCKS5 端口优先分配高位段 `18555..=18655`（全占时回退 `127.0.0.1:0`）。
+- [x] 代理环境隔离与 TUN Fake-IP 温和提醒：`reqwest::Client` 启用 `.no_proxy()`，`tailscaled` / `tailscale` / `ssh` 子进程统一清除代理环境变量并设 `NO_PROXY=*`；后台轻量检测 `198.18.0.0/15` Fake-IP 劫持并在已登录页顶部展示中英双语温和提醒。
+- [x] 有界滚动诊断日志（`<DataDir>/logs/`，`0700`）：`starbridge.log` 与 `tailscaled.log` 均按 2 MB 自动轮转为 `.prev.log`（`tailscaled` 以文件句柄零死锁落盘，失败时自动附带末尾错误摘要），并提供托盘「打开日志目录」与底部「查看日志」入口。
+- [x] 真机集成冒烟测试通过：使用 `state/runtime/tailscaled.exe` 验证无管理员拉起、保活子进程、`NeedsLogin` 状态查询与日志写入。

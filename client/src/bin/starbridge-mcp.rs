@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use starbridge_client::{data_directory, mcp};
+use starbridge_client::{data_directory, logging, mcp};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
@@ -30,15 +30,6 @@ enum Commands {
 
 #[tokio::main]
 async fn main() {
-    // Strictly route any diagnostic logs to stderr so stdout remains pure for MCP JSON-RPC / SSH stream.
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
-        )
-        .with_writer(std::io::stderr)
-        .with_ansi(false)
-        .init();
-
     if let Err(error) = run().await {
         eprintln!("starbridge-mcp: {error:#}");
         std::process::exit(1);
@@ -52,6 +43,8 @@ async fn run() -> anyhow::Result<()> {
         None => None,
     };
     let root = data_directory::resolve_root(cli.data_dir)?;
+    // Strictly write diagnostic logs to `<DataDir>/logs/starbridge.log` so stdout & stderr remain pure for MCP JSON-RPC / SSH stream.
+    logging::init_mcp_logging(&root);
 
     match cli.command {
         Some(Commands::Proxy { host, port }) => mcp::run_proxy(&root, &host, port).await,

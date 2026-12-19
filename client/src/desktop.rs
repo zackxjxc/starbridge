@@ -30,11 +30,13 @@ struct DesktopLifecycle {
 
 struct TrayMenuItems {
     open: MenuItem<tauri::Wry>,
+    logs: MenuItem<tauri::Wry>,
     exit: MenuItem<tauri::Wry>,
 }
 
 struct DesktopText {
     open: &'static str,
+    logs: &'static str,
     exit: &'static str,
     exiting: &'static str,
     tooltip: &'static str,
@@ -44,6 +46,7 @@ fn desktop_text(english: bool) -> DesktopText {
     if english {
         DesktopText {
             open: "Open StarBridge",
+            logs: "Open Logs Folder",
             exit: "Exit",
             exiting: "Exiting…",
             tooltip: "StarBridge · Running in background",
@@ -51,6 +54,7 @@ fn desktop_text(english: bool) -> DesktopText {
     } else {
         DesktopText {
             open: "打开主界面",
+            logs: "打开日志目录",
             exit: "退出",
             exiting: "正在退出…",
             tooltip: "StarBridge · 后台运行",
@@ -145,8 +149,9 @@ fn request_exit(handle: &tauri::AppHandle) {
 fn create_tray(handle: &tauri::AppHandle) -> anyhow::Result<()> {
     let text = current_text(handle);
     let open = MenuItem::with_id(handle, "open", text.open, true, None::<&str>)?;
+    let logs = MenuItem::with_id(handle, "logs", text.logs, true, None::<&str>)?;
     let exit = MenuItem::with_id(handle, "exit", text.exit, true, None::<&str>)?;
-    let menu = Menu::with_items(handle, &[&open, &exit])?;
+    let menu = Menu::with_items(handle, &[&open, &logs, &exit])?;
     let icon = handle
         .default_window_icon()
         .cloned()
@@ -159,6 +164,13 @@ fn create_tray(handle: &tauri::AppHandle) -> anyhow::Result<()> {
         .on_menu_event(|handle, event| match event.id.as_ref() {
             "open" => {
                 let _ = restore_main(handle);
+            }
+            "logs" => {
+                if let Some(app) = handle.try_state::<ClientApp>() {
+                    if let Err(err) = app.open_logs_dir() {
+                        tracing::warn!(error = %err.message, "打开日志目录失败");
+                    }
+                }
             }
             "exit" => request_exit(handle),
             _ => {}
@@ -185,7 +197,7 @@ fn create_tray(handle: &tauri::AppHandle) -> anyhow::Result<()> {
     }
     #[cfg(not(windows))]
     let _ = tray;
-    handle.manage(TrayMenuItems { open, exit });
+    handle.manage(TrayMenuItems { open, logs, exit });
     Ok(())
 }
 
@@ -215,6 +227,7 @@ fn client_set_desktop_locale(
     let text = desktop_text(english);
     if let Some(items) = handle.try_state::<TrayMenuItems>() {
         items.open.set_text(text.open).map_err(|e| e.to_string())?;
+        items.logs.set_text(text.logs).map_err(|e| e.to_string())?;
         let exiting = !items.exit.is_enabled().map_err(|e| e.to_string())?;
         items
             .exit
@@ -317,6 +330,11 @@ async fn client_mcp_config(app: tauri::State<'_, ClientApp>) -> Result<McpConfig
     app.mcp_config().map_err(|e| e.message)
 }
 
+#[tauri::command]
+fn client_open_logs_dir(app: tauri::State<'_, ClientApp>) -> Result<(), String> {
+    app.open_logs_dir().map_err(|e| e.message)
+}
+
 pub fn run(app: ClientApp, root: PathBuf, minimized: bool) -> anyhow::Result<()> {
     let desktop = tauri::Builder::default()
         .manage(app)
@@ -341,6 +359,7 @@ pub fn run(app: ClientApp, root: PathBuf, minimized: bool) -> anyhow::Result<()>
             client_delete_device,
             client_open_ssh,
             client_mcp_config,
+            client_open_logs_dir,
         ])
         .build(tauri::generate_context!())?;
 
@@ -461,9 +480,11 @@ mod tests {
         let zh = desktop_text(false);
         assert_eq!(en.open, "Open StarBridge");
         assert_eq!(zh.open, "打开主界面");
+        assert_eq!(en.logs, "Open Logs Folder");
+        assert_eq!(zh.logs, "打开日志目录");
         assert_eq!(en.exit, "Exit");
         assert_eq!(zh.exit, "退出");
-        for s in [en.open, en.exit, en.exiting, en.tooltip] {
+        for s in [en.open, en.logs, en.exit, en.exiting, en.tooltip] {
             assert!(!s.chars().any(|c| ('\u{3400}'..='\u{9fff}').contains(&c)));
         }
     }
