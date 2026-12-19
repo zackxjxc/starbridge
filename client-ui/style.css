@@ -391,6 +391,16 @@ h1, h2, p { margin: 0; }
   border-color: transparent;
   color: var(--warn);
 }
+.tag-connecting {
+  background: var(--soft);
+  border-color: var(--line);
+  color: var(--dim);
+}
+.tag-unreachable {
+  background: var(--bad-bg);
+  border-color: transparent;
+  color: var(--bad);
+}
 .tag-standby {
   background: var(--soft);
   border-color: var(--line);

@@ -105,6 +105,7 @@ struct AppInner {
     allow_registration: Option<bool>,
     profiles: HashMap<String, DeviceProfile>,
     ping_probes: HashMap<String, tailscale::PeerPingProbe>,
+    probing_peers: HashSet<String>,
     live_status: Option<tailscale::ParsedTailscaleStatus>,
     network_state: String,
     last_error: Option<String>,
@@ -125,6 +126,7 @@ pub struct ClientApp {
     wakeup: Arc<Notify>,
     shutting_down: Arc<AtomicBool>,
     tasks_started: Arc<AtomicBool>,
+    window_visible: Arc<AtomicBool>,
 }
 
 #[derive(Debug)]
@@ -285,6 +287,7 @@ impl ClientApp {
                 allow_registration: None,
                 profiles,
                 ping_probes,
+                probing_peers: HashSet::new(),
                 live_status: None,
                 network_state,
                 last_error: None,
@@ -298,7 +301,13 @@ impl ClientApp {
             wakeup: Arc::new(Notify::new()),
             shutting_down: Arc::new(AtomicBool::new(false)),
             tasks_started: Arc::new(AtomicBool::new(false)),
+            window_visible: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// 标记桌面主窗口当前是否可见；仅当可见时，才允许在新设备上线时自动补发 1 个单包探测。
+    pub fn set_window_visible(&self, visible: bool) {
+        self.window_visible.store(visible, Ordering::Release);
     }
 
     pub fn start_background_tasks(&self) {
@@ -468,17 +477,53 @@ impl ClientApp {
             }
         }
 
-        let mut guard = self.inner.write().await;
-        if guard.session.is_none() {
-            return;
+        let newly_online: Vec<(String, std::net::Ipv4Addr)> = {
+            let mut guard = self.inner.write().await;
+            if guard.session.is_none() {
+                return;
+            }
+            let prev_online: HashSet<String> = guard
+                .live_status
+                .as_ref()
+                .map(|s| {
+                    s.peers
+                        .iter()
+                        .filter(|p| p.online)
+                        .map(|p| p.peer_name.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let mut fresh = Vec::new();
+            for peer in &status.peers {
+                if peer.online {
+                    if !prev_online.contains(&peer.peer_name) {
+                        if let Some(ip) = peer.ipv4 {
+                            fresh.push((peer.peer_name.clone(), ip));
+                        }
+                    }
+                } else {
+                    // 设备离线后清除旧探测缓存，避免下次上线短暂残留过期状态。
+                    guard.ping_probes.remove(&peer.peer_name);
+                }
+            }
+
+            if status.backend_state == "Running" {
+                guard.network_state = "connected".into();
+                guard.last_error = None;
+            } else {
+                guard.network_state = "connecting".into();
+            }
+            guard.live_status = Some(status);
+            fresh
+        };
+
+        if !newly_online.is_empty() && self.window_visible.load(Ordering::Acquire) {
+            let app = self.clone();
+            tokio::spawn(async move {
+                let _ = app.probe_targets(newly_online).await;
+            });
         }
-        if status.backend_state == "Running" {
-            guard.network_state = "connected".into();
-            guard.last_error = None;
-        } else {
-            guard.network_state = "connecting".into();
-        }
-        guard.live_status = Some(status);
     }
 
     async fn adopt_assigned_peer_name(
@@ -706,6 +751,12 @@ impl ClientApp {
                 seen.insert(node.peer_name.clone());
                 let prof = guard.profiles.get(&node.peer_name);
                 let probe = guard.ping_probes.get(&node.peer_name);
+                let connection_mode = if node.online && guard.probing_peers.contains(&node.peer_name)
+                {
+                    "connecting".to_string()
+                } else {
+                    node.resolve_connection_mode(probe).to_string()
+                };
                 peers.push(PeerDeviceView {
                     peer_name: node.peer_name.clone(),
                     display_name: prof
@@ -715,8 +766,8 @@ impl ClientApp {
                     note: prof.map(|p| p.note.clone()).unwrap_or_default(),
                     os: node.os.clone(),
                     online: node.online,
-                    connection_mode: node.resolve_connection_mode(probe).to_string(),
-                    latency_ms: if node.online {
+                    connection_mode,
+                    latency_ms: if node.online && !guard.probing_peers.contains(&node.peer_name) {
                         probe.and_then(|p| p.latency_ms)
                     } else {
                         None
@@ -894,6 +945,7 @@ impl ClientApp {
             guard.session = None;
             guard.profiles.clear();
             guard.ping_probes.clear();
+            guard.probing_peers.clear();
             guard.live_status = None;
             guard.bootstrapped_peers.clear();
             guard.client_pubkey.clear();
@@ -1049,6 +1101,13 @@ impl ClientApp {
         if targets.is_empty() {
             return self.snapshot().await;
         }
+        self.probe_targets(targets).await
+    }
+
+    async fn probe_targets(&self, targets: Vec<(String, std::net::Ipv4Addr)>) -> ClientSnapshot {
+        if targets.is_empty() {
+            return self.snapshot().await;
+        }
 
         let runtime = match tailscale::read_runtime_info(&self.root).await {
             Ok(rt) => rt,
@@ -1056,6 +1115,14 @@ impl ClientApp {
         };
         let tailscale_bin = PathBuf::from(&runtime.tailscale_bin);
         let socket_path = runtime.socket_path.clone();
+
+        let target_names: Vec<String> = targets.iter().map(|(n, _)| n.clone()).collect();
+        {
+            let mut guard = self.inner.write().await;
+            for name in &target_names {
+                guard.probing_peers.insert(name.clone());
+            }
+        }
 
         let mut join_set = tokio::task::JoinSet::new();
         for (peer_name, ip) in targets {
@@ -1069,7 +1136,12 @@ impl ClientApp {
 
         let mut updates = HashMap::new();
         while let Some(joined) = join_set.join_next().await {
-            if let Ok((peer_name, Some(probe))) = joined {
+            if let Ok((peer_name, maybe_probe)) = joined {
+                let probe = maybe_probe.unwrap_or_else(|| tailscale::PeerPingProbe {
+                    mode: "unreachable".into(),
+                    latency_ms: None,
+                    probed_at: starbridge_protocol::now_unix(),
+                });
                 updates.insert(peer_name, probe);
             }
         }
@@ -1080,6 +1152,9 @@ impl ClientApp {
 
         let persisted = {
             let mut guard = self.inner.write().await;
+            for name in &target_names {
+                guard.probing_peers.remove(name);
+            }
             for (peer_name, probe) in updates {
                 guard.ping_probes.insert(peer_name, probe);
             }

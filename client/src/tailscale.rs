@@ -167,6 +167,7 @@ impl ParsedPeerNode {
                 "lan_direct" => "lan_direct",
                 "wan_direct" => "wan_direct",
                 "relay" => "relay",
+                "unreachable" => "unreachable",
                 _ => "standby",
             };
         }

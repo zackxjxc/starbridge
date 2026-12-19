@@ -34,6 +34,8 @@
     '内网直连': 'LAN Direct',
     '公网直连': 'WAN Direct',
     '中转': 'Relay',
+    '连接中…': 'Connecting…',
+    '暂不可达': 'Unreachable',
     '在线': 'Online',
     '在线 · 待命': 'Online · Standby',
     '离线': 'Offline',

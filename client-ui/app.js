@@ -119,6 +119,9 @@
     if (!peer.online || peer.connection_mode === 'offline') {
       return null;
     }
+    if (peer.connection_mode === 'connecting') {
+      return ['tag tag-connecting', t('连接中…')];
+    }
     const fmt = (label) => (typeof peer.latency_ms === 'number' ? `${label} · ${peer.latency_ms} ms` : label);
     if (peer.connection_mode === 'lan_direct') {
       return ['tag tag-lan', fmt(t('内网直连'))];
@@ -128,6 +131,9 @@
     }
     if (peer.connection_mode === 'relay') {
       return ['tag tag-relay', fmt(t('中转'))];
+    }
+    if (peer.connection_mode === 'unreachable') {
+      return ['tag tag-unreachable', t('暂不可达')];
     }
     return null;
   }

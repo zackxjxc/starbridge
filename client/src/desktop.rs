@@ -30,13 +30,11 @@ struct DesktopLifecycle {
 
 struct TrayMenuItems {
     open: MenuItem<tauri::Wry>,
-    logs: MenuItem<tauri::Wry>,
     exit: MenuItem<tauri::Wry>,
 }
 
 struct DesktopText {
     open: &'static str,
-    logs: &'static str,
     exit: &'static str,
     exiting: &'static str,
     tooltip: &'static str,
@@ -46,7 +44,6 @@ fn desktop_text(english: bool) -> DesktopText {
     if english {
         DesktopText {
             open: "Open StarBridge",
-            logs: "Open Logs Folder",
             exit: "Exit",
             exiting: "Exiting…",
             tooltip: "StarBridge · Running in background",
@@ -54,7 +51,6 @@ fn desktop_text(english: bool) -> DesktopText {
     } else {
         DesktopText {
             open: "打开主界面",
-            logs: "打开日志目录",
             exit: "退出",
             exiting: "正在退出…",
             tooltip: "StarBridge · 后台运行",
@@ -97,6 +93,9 @@ fn ensure_valid_window_size(window: &tauri::WebviewWindow, scale_override: Optio
 }
 
 fn hide_main_to_tray(handle: &tauri::AppHandle) -> tauri::Result<()> {
+    if let Some(app) = handle.try_state::<ClientApp>() {
+        app.set_window_visible(false);
+    }
     if let Some(window) = handle.get_webview_window("main") {
         window.hide()?;
     }
@@ -124,6 +123,9 @@ fn restore_main(handle: &tauri::AppHandle) -> tauri::Result<()> {
         window.show()?;
         window.unminimize()?;
         window.set_focus()?;
+    }
+    if let Some(app) = handle.try_state::<ClientApp>() {
+        app.set_window_visible(true);
     }
     trigger_on_demand_ping(handle);
     Ok(())
@@ -157,9 +159,8 @@ fn request_exit(handle: &tauri::AppHandle) {
 fn create_tray(handle: &tauri::AppHandle) -> anyhow::Result<()> {
     let text = current_text(handle);
     let open = MenuItem::with_id(handle, "open", text.open, true, None::<&str>)?;
-    let logs = MenuItem::with_id(handle, "logs", text.logs, true, None::<&str>)?;
     let exit = MenuItem::with_id(handle, "exit", text.exit, true, None::<&str>)?;
-    let menu = Menu::with_items(handle, &[&open, &logs, &exit])?;
+    let menu = Menu::with_items(handle, &[&open, &exit])?;
     let icon = handle
         .default_window_icon()
         .cloned()
@@ -172,13 +173,6 @@ fn create_tray(handle: &tauri::AppHandle) -> anyhow::Result<()> {
         .on_menu_event(|handle, event| match event.id.as_ref() {
             "open" => {
                 let _ = restore_main(handle);
-            }
-            "logs" => {
-                if let Some(app) = handle.try_state::<ClientApp>() {
-                    if let Err(err) = app.open_logs_dir() {
-                        tracing::warn!(error = %err.message, "打开日志目录失败");
-                    }
-                }
             }
             "exit" => request_exit(handle),
             _ => {}
@@ -205,7 +199,7 @@ fn create_tray(handle: &tauri::AppHandle) -> anyhow::Result<()> {
     }
     #[cfg(not(windows))]
     let _ = tray;
-    handle.manage(TrayMenuItems { open, logs, exit });
+    handle.manage(TrayMenuItems { open, exit });
     Ok(())
 }
 
@@ -235,7 +229,6 @@ fn client_set_desktop_locale(
     let text = desktop_text(english);
     if let Some(items) = handle.try_state::<TrayMenuItems>() {
         items.open.set_text(text.open).map_err(|e| e.to_string())?;
-        items.logs.set_text(text.logs).map_err(|e| e.to_string())?;
         let exiting = !items.exit.is_enabled().map_err(|e| e.to_string())?;
         items
             .exit
@@ -441,6 +434,9 @@ pub fn run(app: ClientApp, root: PathBuf, minimized: bool) -> anyhow::Result<()>
 
     window.build()?;
     if !start_hidden {
+        if let Some(app) = desktop.handle().try_state::<ClientApp>() {
+            app.set_window_visible(true);
+        }
         trigger_on_demand_ping(desktop.handle());
     }
 
@@ -506,11 +502,9 @@ mod tests {
         let zh = desktop_text(false);
         assert_eq!(en.open, "Open StarBridge");
         assert_eq!(zh.open, "打开主界面");
-        assert_eq!(en.logs, "Open Logs Folder");
-        assert_eq!(zh.logs, "打开日志目录");
         assert_eq!(en.exit, "Exit");
         assert_eq!(zh.exit, "退出");
-        for s in [en.open, en.logs, en.exit, en.exiting, en.tooltip] {
+        for s in [en.open, en.exit, en.exiting, en.tooltip] {
             assert!(!s.chars().any(|c| ('\u{3400}'..='\u{9fff}').contains(&c)));
         }
     }
