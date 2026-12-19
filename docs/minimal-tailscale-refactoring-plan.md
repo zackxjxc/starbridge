@@ -304,8 +304,8 @@ Headscale 要求 `user.name` 与节点 MagicDNS 标签符合 **RFC 1123 DNS Labe
 每个阶段完成后均须通过 `cargo check` / `cargo test` 及代码守护检查（`jojo_guard.py check --repo .`），并独立提交中文 Git Commit。
 
 ### Phase 0：清理未跟踪文件与建立重构分支
-- [ ] 清理工作区未跟踪的历史临时文件与目录：`1.patch`、`deploy/nginx/`、`design/icon-redesigns/`、`docs/lan-mode-decision-checklist.md`、`docs/vm-mode-prototypes.md`、`ui-prototypes/`。
-- [ ] 从 `master` 切出重构分支 `refactor/minimal-tailscale`。
+- [x] 清理工作区未跟踪的历史临时文件与目录：`1.patch`、`deploy/nginx/`、`design/icon-redesigns/`、`docs/lan-mode-decision-checklist.md`、`docs/vm-mode-prototypes.md`、`ui-prototypes/`。
+- [x] 从 `master` 切出重构分支 `refactor/minimal-tailscale`。
 
 ### Phase 1：砍除旧模块、精简依赖与重写 `protocol`
 - [ ] 删除旧目录与文件：
