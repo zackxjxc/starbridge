@@ -639,12 +639,12 @@ impl LocalSftpHandler {
     }
 
     fn resolve_path(&self, raw: &str) -> PathBuf {
-        let mut trimmed = raw.trim();
+        let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed == "." || trimmed == "~" {
             return self.home_dir.clone();
         }
         #[cfg(windows)]
-        {
+        let trimmed = {
             // OpenSSH SFTP client on Windows prefixes drive paths with `/` (e.g. `/C:/Users/...`).
             let bytes = trimmed.as_bytes();
             if bytes.len() >= 3
@@ -652,9 +652,11 @@ impl LocalSftpHandler {
                 && bytes[1].is_ascii_alphabetic()
                 && bytes[2] == b':'
             {
-                trimmed = &trimmed[1..];
+                &trimmed[1..]
+            } else {
+                trimmed
             }
-        }
+        };
         if let Some(rest) = trimmed.strip_prefix("~/") {
             return self.home_dir.join(rest);
         }
@@ -725,17 +727,21 @@ impl SftpHandler for LocalSftpHandler {
     async fn realpath(&mut self, id: u32, path: SftpString) -> Result<Name, Self::Error> {
         let resolved = self.resolve_path(&path);
         let canonical = std::fs::canonicalize(&resolved).unwrap_or(resolved);
-        let mut display = canonical.to_string_lossy().into_owned();
-        #[cfg(windows)]
-        {
-            if let Some(stripped) = display.strip_prefix(r"\\?\") {
-                display = stripped.to_string();
+        let display = {
+            let raw = canonical.to_string_lossy().into_owned();
+            #[cfg(windows)]
+            {
+                let mut s = raw.strip_prefix(r"\\?\").unwrap_or(&raw).replace('\\', "/");
+                if !s.starts_with('/') {
+                    s.insert(0, '/');
+                }
+                s
             }
-            display = display.replace('\\', "/");
-            if !display.starts_with('/') {
-                display.insert(0, '/');
+            #[cfg(not(windows))]
+            {
+                raw
             }
-        }
+        };
         let attrs = std::fs::metadata(&canonical)
             .map(|m| Self::metadata_to_attrs(&m))
             .unwrap_or_default();
