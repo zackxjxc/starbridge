@@ -13,9 +13,8 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import tomllib
 
-from fetch_runtime import parse_manifest, sha256
+from fetch_runtime import load_toml, parse_manifest, sha256
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -83,7 +82,7 @@ def package(binary: Path, runtime: Path, cache: Path, output: Path, signing_iden
         subprocess.run(["lipo", str(source), "-verify_arch", "arm64"], check=True, capture_output=True)
 
     config = json.loads((REPO / "client/tauri.conf.json").read_text(encoding="utf-8"))
-    version = tomllib.loads((REPO / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+    version = load_toml(REPO / "Cargo.toml")["workspace"]["package"]["version"]
     output.parent.mkdir(parents=True, exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix=".starbridge-package-", dir=output.parent) as temporary:

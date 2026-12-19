@@ -7,9 +7,8 @@ import argparse
 import os
 from pathlib import Path
 import re
-import tomllib
 
-from fetch_runtime import sha256
+from fetch_runtime import load_toml, sha256
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -21,7 +20,7 @@ PACKAGES = (
 
 
 def release_version(tag: str = "") -> str:
-    version = tomllib.loads((REPO / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+    version = load_toml(REPO / "Cargo.toml")["workspace"]["package"]["version"]
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise SystemExit("发布版本必须是 Cargo.toml 中的三段数字版本")
     if tag and tag not in (version, f"v{version}"):

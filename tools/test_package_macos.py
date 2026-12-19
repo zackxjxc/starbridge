@@ -7,11 +7,11 @@ from pathlib import Path
 import plistlib
 import tarfile
 import tempfile
-import tomllib
 import unittest
 from unittest.mock import patch
 import zipfile
 
+from fetch_runtime import load_toml
 import package_macos
 
 
@@ -88,7 +88,7 @@ class MacPackageTests(unittest.TestCase):
         contents = self.output / "Contents"
         info = plistlib.loads((contents / "Info.plist").read_bytes())
         self.assertEqual(info["CFBundleExecutable"], "starbridge")
-        version = tomllib.loads((package_macos.REPO / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+        version = load_toml(package_macos.REPO / "Cargo.toml")["workspace"]["package"]["version"]
         self.assertEqual(info["CFBundleShortVersionString"], version)
         self.assertTrue((contents / "MacOS" / "starbridge").is_file())
         self.assertTrue((contents / "MacOS" / "starbridge-mcp").is_file())

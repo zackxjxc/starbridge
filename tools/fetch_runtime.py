@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -18,15 +20,53 @@ import urllib.request
 import zipfile
 
 
-def parse_manifest(path: Path) -> list[dict[str, str]]:
+def _parse_minimal_toml(text: str) -> dict:
+    """Zero-dependency fallback parser for simple [a.b] / [[array]] / key = "value" TOML files (Python < 3.11 without tomli)."""
+    root: dict = {}
+    current: dict = root
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[[") and line.endswith("]]"):
+            name = line[2:-2].strip()
+            bucket = root.setdefault(name, [])
+            if not isinstance(bucket, list):
+                raise ValueError(f"TOML table conflict: {name}")
+            item: dict = {}
+            bucket.append(item)
+            current = item
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            parts = [part.strip() for part in line[1:-1].split(".") if part.strip()]
+            node = root
+            for part in parts:
+                nxt = node.setdefault(part, {})
+                if not isinstance(nxt, dict):
+                    raise ValueError(f"TOML section conflict: {part}")
+                node = nxt
+            current = node
+            continue
+        match = re.match(r'^([A-Za-z0-9_.-]+)\s*=\s*"([^"]*)"\s*(?:#.*)?$', line)
+        if match:
+            current[match.group(1)] = match.group(2)
+    return root
+
+
+def load_toml(path: Path) -> dict:
+    text = path.read_text(encoding="utf-8")
     try:
         import tomllib
-    except ModuleNotFoundError:  # pragma: no cover
+    except ModuleNotFoundError:
         try:
-            import tomli as tomllib
-        except ModuleNotFoundError as exc:
-            raise SystemExit("需要 Python 3.11+，或在旧版本中安装 tomli") from exc
-    data = tomllib.loads(path.read_text(encoding="utf-8"))
+            import tomli as tomllib  # type: ignore[no-redef]
+        except ModuleNotFoundError:
+            return _parse_minimal_toml(text)
+    return tomllib.loads(text)
+
+
+def parse_manifest(path: Path) -> list[dict[str, str]]:
+    data = load_toml(path)
     artifacts = data.get("artifact", [])
     if not isinstance(artifacts, list):
         raise SystemExit(f"{path} 中的 artifact 必须是数组")
@@ -181,7 +221,12 @@ def fetch(artifact: dict[str, str], cache: Path, output: Path) -> dict[str, str]
                     destination = (unpacked / member.name).resolve()
                     if not destination.is_relative_to(unpacked.resolve()):
                         raise SystemExit(f"归档路径越界: {member.name}")
-                bundle.extractall(unpacked, filter="data")
+                    if member.issym() or member.islnk():
+                        raise SystemExit(f"归档包含不允许的链接项: {member.name}")
+                if "filter" in inspect.signature(bundle.extractall).parameters:
+                    bundle.extractall(unpacked, filter="data")
+                else:
+                    bundle.extractall(unpacked)
             if build_mode == "tailscale-go":
                 search_root = build_tailscale_go(unpacked, artifact["version"])
                 expected_bins = ("tailscaled", "tailscale")

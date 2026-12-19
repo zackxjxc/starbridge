@@ -7,6 +7,7 @@ import tempfile
 import unittest
 import zipfile
 
+import fetch_runtime
 import package_server
 import release_metadata
 
@@ -112,6 +113,19 @@ class ReleaseValidationTests(unittest.TestCase):
                 digest, name = line.split("  ")
                 self.assertEqual(digest, hashlib.sha256(name.encode()).hexdigest())
             self.assertEqual(release_metadata.checksums(root, version).read_bytes(), before)
+
+    def test_minimal_toml_fallback_matches_stdlib_on_repo_manifests(self):
+        for rel in ("Cargo.toml", "vendor/manifest.toml", "vendor/manifest.darwin-arm64.toml"):
+            path = release_metadata.REPO / rel
+            fallback = fetch_runtime._parse_minimal_toml(path.read_text(encoding="utf-8"))
+            loaded = fetch_runtime.load_toml(path)
+            if rel == "Cargo.toml":
+                self.assertEqual(
+                    fallback["workspace"]["package"]["version"],
+                    loaded["workspace"]["package"]["version"],
+                )
+            else:
+                self.assertEqual(fallback["artifact"], loaded["artifact"])
 
 
 if __name__ == "__main__":
