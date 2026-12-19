@@ -1,53 +1,41 @@
 # StarBridge 未来演进与插件化升级路线图
 
-本文档基于极简 `Tailscale 用户态引擎 + 原生 SSH + MCP` 底座落地后的现状，沉淀尚未纳入一期范围但具备明确实用价值的后续演进方向。
+本文档基于极简 `Tailscale 用户态引擎 + 原生 SSH + MCP` 底座落地后的现状，仅保留已明确暂缓、留待未来特定场景或对外公开发布阶段再评估的演进方向。
 
 ---
 
-## 一、AI 宿主与分发形态演进（插件化与无 GUI 自举）
+## 一、AI 宿主与无 GUI 节点管理形态演进
 
-当前一期采用「**系统托盘桌面端（管登录与 `tailscaled` 常驻）+ 轻量 `starbridge-mcp`（读取本地共享运行时）**」组合。后续可沿以下两条路径演进，但**不建议并入通用工具集插件（如 `agy-powertools`）**：
+当前版本采用「**系统托盘桌面端（管登录、节点配置与 `tailscaled` 常驻）+ 轻量 `starbridge-mcp`（暴露 `list_devices` 与 `ssh_exec` 两个原子工具）**」组合。未来向纯插件化或无桌面环境演进时，遵循以下边界与两条互补路径：
 
-### 1. 为什么应保持独立插件，而非并入 `agy-powertools`？
-- **职责与体积隔离**：`agy-powertools` 等通用工具集定位为纯脚本、零重型二进制、无后台常驻进程的轻量会话辅助工具；而 StarBridge 携带约 40 MB 的跨平台 `tailscaled` / `tailscale` 运行时、长生命周期组网守护进程与账号加密会话状态。
-- **解耦发版**：保持独立的 `starbridge` 插件包，可独立跟随 Tailscale 安全版本更新，避免拖累轻量工具集的拉取体积与升级节奏。
+### 1. 插件边界原则：保持独立 `starbridge` 插件，不并入 `agy-powertools`
+- **职责与体积解耦**：`agy-powertools` 等通用工具集定位为纯脚本、零外部重型二进制、无常驻后台进程的轻量会话辅助集；而 StarBridge 包含约 40 MB 的跨平台 `tailscaled` / `tailscale` 运行时、长生命周期组网守护进程与加密登录会话。
+- **独立分发优势**：封装为独立的 `starbridge` 插件包可独立跟随 Tailscale 安全版本演进，避免拖累轻量脚本工具集的安装体积与发版节奏。
 
-### 2. 演进形态 A：无 GUI 纯独立 MCP 自举模式（Headless Self-Contained MCP）
-- **目标场景**：在不想打开任何桌面窗口的极客开发环境，或无图形界面的 Linux 开发机上，仅配置一个 `starbridge-mcp` 即可独立完成组网与远程调度。
-- **登录与安全边界（严禁密码进大模型上下文）**：
-  - **绝不设计让用户在 AI 聊天框里输入明文密码的 MCP 工具**（防止密码进入云端模型上下文或对话日志）；
-  - 改为提供本地终端一次性交互命令 `starbridge-mcp login`（直接在终端隐藏回显输入服务器 URL、账号与密码，加密落盘至本地 `0600` 的 `session.enc`），或支持通过环境变量传入一次性受限 `Pre-Auth Key`；
-  - 当 `starbridge-mcp` 被 AI 拉起时，先检查 `<DataDir>/runtime.json` 中是否已有存活的桌面端 `tailscaled`：若有则直接零开销复用；若无则由 `starbridge-mcp` 在后台自行拉起独立守护态 `tailscaled`。
+### 2. 路径 A：Antigravity 原生插件包（`MCP + Skill + 侧边栏 MCP App 面板`）
+- **一键开箱体验**：将 `starbridge-mcp`、配套远程运维 Skill 以及基于 **MCP App** 的内嵌可视化侧边栏面板打包为标准 Antigravity 插件，免去手动复制粘贴 MCP JSON 配置的步骤。
+- **内嵌面板管理**：直接在 Agent 侧边栏内完成 3 框登录、查看在线设备、重命名设备业务名/备注以及切换「仅限直连」开关。
+- **常驻守护协同**：由于编辑器插件子进程随宿主会话关闭而退出，对于需要 **24 小时作为「被控端」待命**或脱离编辑器单独使用系统终端 `ssh` 的机器，插件与后台常驻守护进程共享同一个 `<DataDir>` 状态目录（有守护进程则直接复用，无则按需自举拉起）。
 
-### 3. 演进形态 B：Antigravity 原生插件包（MCP + Skill + MCP App 面板）
-- **组成结构**：将 `starbridge-mcp`、一个配套的 `remote-ssh` 运维 Skill（指导 AI 先查设备备注画像、合理控制超时与跨机排障）以及一个基于 **MCP App** 的内嵌交互式侧边栏面板打包为标准 Antigravity 插件，实现免手改 JSON 配置的一键启用。
-- **内嵌 UI 面板职责**：在 IDE / Agent 侧边栏内直接完成 3 框登录、查看在线设备、修改设备业务名/备注、切换「仅限直连」开关。
-- **常驻生命周期互补**：纯编辑器插件子进程随编辑器关闭而退出；对于需要 **24 小时作为「被控端」待命**或**关闭编辑器后仍在系统终端单独使用 `ssh`** 的机器，继续保留系统级后台守护进程（或现有轻量托盘端），两者通过同一个 `<DataDir>` 状态目录无缝协同。
+### 3. 路径 B：纯无 GUI 自举模式 + 按需本地浏览器管理页
+- **适用场景**：面向纯命令行开发环境或不想常驻桌面 WebView 窗口的用户，仅运行单个二进制即可完成组网与 MCP 接入。
+- **免命令行记忆的节点管理与安全登录**：
+  - **严禁密码经过大模型上下文**：绝不通过对话文本让用户向 AI 发送明文账号密码；
+  - **复用内置本地 HTTP 管理页**：复用客户端现有的 `--headless` 本地回环 Web 服务能力——当检测到未登录或用户需要批量管理/重命名多台设备节点时，在本地 `127.0.0.1:<随机端口>` 按需拉起管理页并在系统浏览器打开，复用同一套两页式界面完成登录与节点管理，无需记忆繁琐的 CLI 子命令。
 
 ---
 
-## 二、核心能力与多平台扩展路线
+## 二、多平台与公开分发扩展路线
 
-在保持「不在数据面居中转发、能砍的复杂度坚决不加」的前提下，保留以下 5 项高性价比能力升级：
-
-### 1. MCP 原生远端文件传输工具（`upload_file` / `download_file`）
-- **痛点**：目前 MCP 仅提供 `list_devices` 与 `ssh_exec`。当 AI 需要向远端电脑投递脚本/补丁，或从远端拉取日志/产物文件时，只能靠 `ssh_exec` 拼接文本或 `base64` 编码，不仅大文件极慢，还会严重消耗大模型上下文 Token。
-- **方案**：直接复用系统自带 `scp`（同样挂载 `-o ProxyCommand="starbridge-mcp proxy %h %p"`，天然继承现有的双向「仅限直连」合规熔断保护），在 `starbridge-mcp` 中新增 `upload_file` 与 `download_file` 两个工具，文件内容直接在本地磁盘与远端磁盘间加密流式传输，0 Token 损耗。
+### 1. Linux 无桌面常驻节点（`starbridge --headless` + `systemd --user`）
+- **目标场景**：将 Linux GPU 训练/编译机、云服务器与家用 NAS 纳入同一套账号组网，使其作为常驻「被控端」供 Windows / macOS 主控机上的 AI 随时调度。
+- **落地方案**：在发布流水线中增加无 Tauri 桌面依赖的 `linux-x86_64` / `linux-arm64` 客户端命令行构建产物，配合普通用户权限的 `systemd --user` 实现开机自启（继续采用 `--tun=userspace-networking`，无需 `root` 权限与 `/dev/net/tun` 虚拟网卡）；Linux 节点仅需一次后台登录常驻，业务重命名、备注与「仅限直连」属性直接由用户在手头的桌面端界面统一可视化修改并全局同步。
 
 ### 2. 免自建服务器的「零服务器双模接入」
-- **痛点**：当前登录固定对接自建 `starbridge-server` 3 框账号体系；若分享给没有自建服务器的朋友或临时应急，存在部署门槛。
-- **方案**：在登录页「高级接入方式」中补充两种零账号后端负担的可选模式：
-  1. **标准版官方 Tailscale 模式**：不传 `--login-server`，唤醒系统浏览器登录用户自己的免费官方 Tailscale 账号（利用官方免费设备额度即刻组网，继续享受无虚拟网卡 SOCKS5 + `starbridge-mcp` 能力）；
-  2. **原生 Headscale Pre-Auth Key 直连模式**：无需额外部署 `starbridge-server`，直接填写 `Headscale URL + Pre-Auth Key` 即可入网（设备业务命名与 `direct_only` 属性退化为本机 `device-profiles.json` 本地持久化）。
+- **目标场景**：当前客户端专注服务自建 `starbridge-server + Headscale` 的 3 框登录；未来对外发布公开插件或分享给无自建服务器的用户时，可按需在高级选项中开放两种零账号后端负担的接入方式：
+  1. **直连官方标准版 Tailscale**：不传 `--login-server`，唤起系统浏览器登录用户自己的免费官方 Tailscale 账号，零服务器部署门槛即可获得无虚拟网卡 SOCKS5 + `starbridge-mcp` 调度能力；
+  2. **直填原生 Headscale `Pre-Auth Key`**：无需部署 `starbridge-server`，直接填写 `Headscale URL + Pre-Auth Key` 入网（设备业务命名与 `direct_only` 属性退化为本机本地持久化）。
 
-### 3. Linux 无桌面常驻客户端（`starbridge-daemon` + `systemd --user`）
-- **痛点**：开发者常见远端主力机包括 Linux GPU 训练/编译机、云服务器与家用 NAS，这些设备无桌面环境，无法运行 Tauri 托盘窗口。
-- **方案**：将现有客户端核心编译为无 Tauri 依赖的 `linux-x86_64` / `linux-arm64` 命令行程序（`starbridge login` + `starbridge daemon`），配合普通用户权限的 `systemd --user` 开机自启（同样采用 `--tun=userspace-networking`，无需 `root` 权限与 `/dev/net/tun` 设备），使 Linux 主机与 NAS 也能作为一等公民出现在设备列表与 AI MCP 调度目标中。
-
-### 4. 连接路径细分与按需实时延迟探测
-- **现状**：底层已区分 `direct`（直连）与 `relay`（中转）。
-- **升级**：在 UI 设备行与 `list_devices` 返回值中进一步区分「局域网/内网直连」与「跨公网 NAT 打洞直连」（结合 `CurAddr` 私网/公网网段判定），并提供轻量的按需 `tailscale ping` 毫秒级延迟测量展示，方便直观确认穿透质量。
-
-### 5. Windows 主程序代码签名（消除首次下载 SmartScreen 提示）
-- **现状**：内置的 `tailscaled.exe` 与 `tailscale.exe` 已采用 Tailscale Inc. 原厂微软商业数字签名，免除杀软对组网引擎的误报；但自编译的 `starbridge.exe` 与 `starbridge-mcp.exe` 从浏览器下载解压后仍带有 NTFS `Mark-of-the-Web (Zone.Identifier)` 标记，首次双击可能触发 Windows SmartScreen 未知发布者提示。
-- **升级**：在 GitHub Actions 发布流水线中接入开源项目代码签名（如 SignPath.io 开源签名或自有 OV/EV 代码签名证书），实现全包所有 `.exe` 100% 正式数字签名。
+### 3. Windows 主程序接入 SignPath Foundation 开源代码签名
+- **现状说明**：包内的 `tailscaled.exe` 与 `tailscale.exe` 已直接提取自官方 MSI，具备 `Tailscale Inc.` 原厂微软商业数字签名，免除杀软对组网引擎的误报拦截；自编译的 `starbridge.exe` 与 `starbridge-mcp.exe` 从浏览器下载解压后带有 NTFS `Mark-of-the-Web` 标记，首次运行可能提示未知发布者。
+- **升级时机与方案**：待项目积累正式公开 Release 版本及一定外部社区用户量、满足 SignPath Foundation 开源项目人工审核门槛后，接入 `signpath/github-action-submit-signing-request` 云端托管自动签名流水线——既可使全包 `.exe` 拥有微软信任的 `SignPath Foundation` 机构数字签名、彻底消除首次下载 SmartScreen 提示，又无需承担商业证书年费或暴露个人开发者实名隐私。
