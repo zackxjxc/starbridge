@@ -11,21 +11,9 @@ pub struct DataDirectory {
 }
 
 pub fn default_root() -> anyhow::Result<PathBuf> {
-    #[cfg(windows)]
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .ok_or_else(|| anyhow::anyhow!("无法确定系统 LocalAppData 目录，请检查当前系统用户环境"))?;
-    #[cfg(target_os = "macos")]
-    let base = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .ok_or_else(|| anyhow::anyhow!("无法确定当前用户目录"))?
-        .join("Library/Application Support");
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
-        .ok_or_else(|| anyhow::anyhow!("无法确定当前用户数据目录，请使用 --data-dir 指定数据目录"))?;
+    let base_dirs = directories::BaseDirs::new()
+        .ok_or_else(|| anyhow::anyhow!("无法确定当前系统用户数据目录，请使用 --data-dir 指定数据目录"))?;
+    let base = base_dirs.data_local_dir().to_path_buf();
     anyhow::ensure!(base.is_absolute(), "系统用户数据目录必须是绝对路径");
     Ok(base.join("StarBridge"))
 }

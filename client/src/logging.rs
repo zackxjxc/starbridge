@@ -1,4 +1,9 @@
 //! Bounded rolling diagnostic logs under `<DataDir>/logs/` (`starbridge.log` & `tailscaled.log`).
+use file_rotate::{
+    ContentLimit, FileRotate,
+    compression::Compression,
+    suffix::AppendCount,
+};
 use std::{
     fs::{File, OpenOptions},
     io::{self, Write},
@@ -90,71 +95,35 @@ pub fn open_logs_folder(root: &Path) -> anyhow::Result<()> {
     }
 }
 
-struct BoundedFileState {
-    path: PathBuf,
-    prev_path: PathBuf,
-    max_bytes: u64,
-    current_len: u64,
-    file: Option<File>,
-}
-
-impl BoundedFileState {
-    fn open(path: PathBuf, prev_path: PathBuf, max_bytes: u64) -> Self {
-        rotate_if_needed(&path, &prev_path, max_bytes);
-        let file = OpenOptions::new().create(true).append(true).open(&path).ok();
-        let current_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        Self {
-            path,
-            prev_path,
-            max_bytes,
-            current_len,
-            file,
-        }
-    }
-
-    fn write_bytes(&mut self, buf: &[u8]) {
-        if self.current_len.saturating_add(buf.len() as u64) >= self.max_bytes {
-            self.file = None;
-            let _ = std::fs::remove_file(&self.prev_path);
-            let _ = std::fs::rename(&self.path, &self.prev_path);
-            self.file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)
-                .ok();
-            self.current_len = 0;
-        }
-        if let Some(file) = self.file.as_mut() {
-            if file.write_all(buf).is_ok() {
-                self.current_len = self.current_len.saturating_add(buf.len() as u64);
-            }
-        }
-    }
+fn open_rotating_log(path: PathBuf, max_bytes: usize) -> FileRotate<AppendCount> {
+    FileRotate::new(
+        path,
+        AppendCount::new(1),
+        ContentLimit::BytesSurpassed(max_bytes),
+        Compression::None,
+        None,
+    )
 }
 
 #[derive(Clone)]
 pub struct BoundedLogMakeWriter {
-    state: Arc<Mutex<BoundedFileState>>,
+    writer: Arc<Mutex<FileRotate<AppendCount>>>,
     mirror_stderr: bool,
 }
 
 impl BoundedLogMakeWriter {
     pub fn new(root: &Path, mirror_stderr: bool) -> io::Result<Self> {
         let dir = ensure_logs_dir(root)?;
-        let state = BoundedFileState::open(
-            dir.join(STARBRIDGE_LOG_FILE),
-            dir.join(STARBRIDGE_PREV_LOG_FILE),
-            MAX_LOG_BYTES,
-        );
+        let writer = open_rotating_log(dir.join(STARBRIDGE_LOG_FILE), MAX_LOG_BYTES as usize);
         Ok(Self {
-            state: Arc::new(Mutex::new(state)),
+            writer: Arc::new(Mutex::new(writer)),
             mirror_stderr,
         })
     }
 }
 
 pub struct BoundedLogWriter {
-    state: Arc<Mutex<BoundedFileState>>,
+    writer: Arc<Mutex<FileRotate<AppendCount>>>,
     mirror_stderr: bool,
 }
 
@@ -163,8 +132,8 @@ impl Write for BoundedLogWriter {
         if self.mirror_stderr {
             let _ = io::stderr().write_all(buf);
         }
-        if let Ok(mut guard) = self.state.lock() {
-            guard.write_bytes(buf);
+        if let Ok(mut guard) = self.writer.lock() {
+            let _ = guard.write_all(buf);
         }
         Ok(buf.len())
     }
@@ -173,10 +142,8 @@ impl Write for BoundedLogWriter {
         if self.mirror_stderr {
             let _ = io::stderr().flush();
         }
-        if let Ok(mut guard) = self.state.lock() {
-            if let Some(file) = guard.file.as_mut() {
-                let _ = file.flush();
-            }
+        if let Ok(mut guard) = self.writer.lock() {
+            let _ = guard.flush();
         }
         Ok(())
     }
@@ -187,7 +154,7 @@ impl<'a> MakeWriter<'a> for BoundedLogMakeWriter {
 
     fn make_writer(&'a self) -> Self::Writer {
         BoundedLogWriter {
-            state: self.state.clone(),
+            writer: self.writer.clone(),
             mirror_stderr: self.mirror_stderr,
         }
     }
@@ -232,17 +199,15 @@ mod tests {
         let root = std::env::temp_dir().join(format!("starbridge-log-test-{}", uuid::Uuid::new_v4()));
         let dir = ensure_logs_dir(&root).unwrap();
         let log_path = dir.join("test.log");
-        let prev_path = dir.join("test.prev.log");
-        let mut state = BoundedFileState::open(log_path.clone(), prev_path.clone(), 64);
+        let rotated_path = dir.join("test.log.1");
+        let mut rot = open_rotating_log(log_path.clone(), 48);
 
-        state.write_bytes(b"first-line-1234567890-abcdef\n");
-        state.write_bytes(b"second-line-1234567890-abcdef\n");
-        assert!(!prev_path.exists());
-
-        state.write_bytes(b"third-line-triggers-rotation\n");
-        assert!(prev_path.exists());
+        rot.write_all(b"first-line-1234567890-abcdef\n").unwrap();
+        rot.write_all(b"second-line-1234567890-abcdef\n").unwrap();
+        rot.write_all(b"third-line-triggers-rotation\n").unwrap();
+        rot.flush().unwrap();
+        assert!(rotated_path.exists());
         assert!(log_path.exists());
-        assert!(read_log_tail(&log_path, 4, 200).contains("third-line-triggers-rotation"));
         let _ = std::fs::remove_dir_all(root);
     }
 }

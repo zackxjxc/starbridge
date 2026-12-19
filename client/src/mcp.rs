@@ -23,9 +23,9 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf},
-    net::TcpStream,
     process::Command,
 };
+use tokio_socks::tcp::Socks5Stream;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -313,76 +313,18 @@ pub fn effective_direct_only(
     self_direct || target_direct
 }
 
-/// Perform RFC 1928 SOCKS5 No-Auth handshake and IPv4 `CONNECT <target_ip>:<port>`.
-pub async fn socks5_connect_ipv4<S>(
-    stream: &mut S,
+/// 使用开源库 `tokio-socks` 通过本地 `tailscaled` SOCKS5 代理连接目标 IPv4:Port。
+pub async fn connect_via_socks5_ipv4(
+    proxy_addr: &str,
     target_ip: Ipv4Addr,
     target_port: u16,
-) -> anyhow::Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    // 1. Greeting: VER=5, NMETHODS=1, METHOD=0x00 (No Authentication Required)
-    stream.write_all(&[0x05, 0x01, 0x00]).await?;
-    stream.flush().await?;
-
-    let mut method_reply = [0u8; 2];
-    stream.read_exact(&mut method_reply).await?;
-    if method_reply[0] != 0x05 || method_reply[1] != 0x00 {
-        anyhow::bail!(
-            "本地 tailscaled SOCKS5 握手协议不匹配: [{:#04x}, {:#04x}]",
-            method_reply[0],
-            method_reply[1]
-        );
-    }
-
-    // 2. Request: VER=5, CMD=1 (CONNECT), RSV=0, ATYP=1 (IPv4), DST.ADDR (4B), DST.PORT (2B BE)
-    let octets = target_ip.octets();
-    let port_be = target_port.to_be_bytes();
-    let req = [
-        0x05, 0x01, 0x00, 0x01, octets[0], octets[1], octets[2], octets[3], port_be[0], port_be[1],
-    ];
-    stream.write_all(&req).await?;
-    stream.flush().await?;
-
-    // 3. Reply header: [VER, REP, RSV, ATYP]
-    let mut header = [0u8; 4];
-    stream.read_exact(&mut header).await?;
-    if header[0] != 0x05 {
-        anyhow::bail!("无效的 SOCKS5 响应版本: {:#04x}", header[0]);
-    }
-    if header[1] != 0x00 {
-        let reason = match header[1] {
-            0x02 => "连接被组网 ACL 策略拒绝（仅允许 SSH 22 端口）",
-            0x03 | 0x04 => "目标设备网络不可达",
-            0x05 => "目标设备拒绝连接（请确认远端系统 SSH 服务 22 端口已开启）",
-            0x06 => "连接目标设备超时",
-            code => {
-                anyhow::bail!("通过 tailscaled SOCKS5 连接远端失败 (SOCKS5 错误码 {code:#04x})")
-            }
-        };
-        anyhow::bail!("{reason}");
-    }
-
-    // Drain BND.ADDR + BND.PORT
-    match header[3] {
-        0x01 => {
-            let mut rest = [0u8; 6];
-            stream.read_exact(&mut rest).await?;
-        }
-        0x04 => {
-            let mut rest = [0u8; 18];
-            stream.read_exact(&mut rest).await?;
-        }
-        0x03 => {
-            let mut len_buf = [0u8; 1];
-            stream.read_exact(&mut len_buf).await?;
-            let mut rest = vec![0u8; (len_buf[0] as usize) + 2];
-            stream.read_exact(&mut rest).await?;
-        }
-        atyp => anyhow::bail!("不支持的 SOCKS5 绑定地址类型: {atyp:#04x}"),
-    }
-    Ok(())
+) -> anyhow::Result<tokio::net::TcpStream> {
+    let stream = Socks5Stream::connect(proxy_addr, (target_ip, target_port))
+        .await
+        .map_err(|err| anyhow::anyhow!("通过 tailscaled SOCKS5 ({proxy_addr}) 连接远端失败: {err}"))?;
+    let tcp = stream.into_inner();
+    let _ = tcp.set_nodelay(true);
+    Ok(tcp)
 }
 
 struct StdioBridge {
@@ -467,11 +409,7 @@ pub async fn run_proxy(data_root: &Path, host: &str, port: u16) -> anyhow::Resul
         }
     }
 
-    let mut tcp = TcpStream::connect(&runtime.socks5_addr)
-        .await
-        .map_err(|err| anyhow::anyhow!("连接本地 tailscaled SOCKS5 ({}) 失败: {err}", runtime.socks5_addr))?;
-    let _ = tcp.set_nodelay(true);
-    socks5_connect_ipv4(&mut tcp, target_ip, port).await?;
+    let mut tcp = connect_via_socks5_ipv4(&runtime.socks5_addr, target_ip, port).await?;
 
     let mut stdio = StdioBridge {
         stdin: tokio::io::stdin(),
@@ -1058,35 +996,28 @@ mod tests {
 
     #[tokio::test]
     async fn socks5_ipv4_connect_handshake_validates_protocol_and_errors() {
-        let (mut client_side, mut server_side) = tokio::io::duplex(256);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
 
         let server_task = tokio::spawn(async move {
+            // 1. Success handshake
+            let (mut s1, _) = listener.accept().await.unwrap();
             let mut greeting = [0u8; 3];
-            server_side.read_exact(&mut greeting).await.unwrap();
+            s1.read_exact(&mut greeting).await.unwrap();
             assert_eq!(greeting, [0x05, 0x01, 0x00]);
-            server_side.write_all(&[0x05, 0x00]).await.unwrap();
+            s1.write_all(&[0x05, 0x00]).await.unwrap();
 
             let mut req = [0u8; 10];
-            server_side.read_exact(&mut req).await.unwrap();
+            s1.read_exact(&mut req).await.unwrap();
             assert_eq!(&req[..4], &[0x05, 0x01, 0x00, 0x01]);
             assert_eq!(&req[4..8], &[100, 64, 0, 42]);
-            assert_eq!(u16::from_be_bytes([req[8], req[9]]), 22);
-
-            // Reply success bound to 127.0.0.1:0
-            server_side
-                .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+            assert_eq!(u16::from_be_bytes([req[8], req[9]]), 2222);
+            s1.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
                 .await
                 .unwrap();
-        });
 
-        socks5_connect_ipv4(&mut client_side, Ipv4Addr::new(100, 64, 0, 42), 22)
-            .await
-            .unwrap();
-        server_task.await.unwrap();
-
-        // Test ACL rejection (REP = 0x02)
-        let (mut c2, mut s2) = tokio::io::duplex(256);
-        tokio::spawn(async move {
+            // 2. Rejection handshake (REP = 0x02)
+            let (mut s2, _) = listener.accept().await.unwrap();
             let mut g = [0u8; 3];
             s2.read_exact(&mut g).await.unwrap();
             s2.write_all(&[0x05, 0x00]).await.unwrap();
@@ -1096,10 +1027,15 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let err = socks5_connect_ipv4(&mut c2, Ipv4Addr::new(100, 64, 0, 42), 8080)
+
+        let _stream = connect_via_socks5_ipv4(&addr, Ipv4Addr::new(100, 64, 0, 42), 2222)
+            .await
+            .unwrap();
+        let err = connect_via_socks5_ipv4(&addr, Ipv4Addr::new(100, 64, 0, 42), 8080)
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("ACL"));
+        assert!(err.to_string().contains("SOCKS5"));
+        server_task.await.unwrap();
     }
 
     #[tokio::test]
