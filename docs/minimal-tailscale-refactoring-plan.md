@@ -308,12 +308,12 @@ Headscale 要求 `user.name` 与节点 MagicDNS 标签符合 **RFC 1123 DNS Labe
 - [x] 从 `master` 切出重构分支 `refactor/minimal-tailscale`。
 
 ### Phase 1：砍除旧模块、精简依赖与重写 `protocol`
-- [ ] 删除旧目录与文件：
+- [x] 删除旧目录与文件：
   - `admin-ui/`、`vendor/manifest.linux-arm64.toml`、`tools/popup-step-diagnostic/`、`tools/test-peer-connectivity.py`、`tools/test_windows_ssh_console.py`、`start-controller.bat`、`start-executor.bat`、`start-node.bat`、`deploy/windows/`；
   - `server/src/diagnostics.rs`、`server/src/enrollment.rs`、`server/src/route_ready.rs`；
   - `client/src/lan.rs`、`client/src/connections.rs`、`client/src/diagnostics.rs`、`client/src/history.rs`、`client/src/enrollment.rs`、`client/src/profiles.rs`、`client/src/profile.rs`、`client/src/startup.rs`、`client/src/bin/starbridge-ssh-session.rs`。
-- [ ] 清理根 `Cargo.toml`、`server/Cargo.toml`、`client/Cargo.toml`：移除 `libp2p`、`futures`、`webbrowser`、`machine-uid`（如无需）等冗余依赖；按需引入 `argon2`（服务端）、`chacha20poly1305` + `rand`（客户端加密存储）、`tauri-plugin-autostart`（客户端开机自启）。
-- [ ] 重写 `protocol/src/lib.rs`，定义精简 DTO 并补齐序列化单测；全仓检索确保无任何私有域名硬编码。
+- [x] 清理根 `Cargo.toml`、`server/Cargo.toml`、`client/Cargo.toml`：移除 `libp2p`、`futures`、`webbrowser`、`machine-uid`（如无需）等冗余依赖；按需引入 `argon2`（服务端）、`chacha20poly1305` + `rand`（客户端加密存储）、`tauri-plugin-autostart`（客户端开机自启）。
+- [x] 重写 `protocol/src/lib.rs`，定义精简 DTO 并补齐序列化单测；全仓检索确保无任何私有域名硬编码。
 
 ### Phase 2：实现极简 `starbridge-server` 与 Headscale 网关
 - [ ] 新增 `server/src/headscale.rs`：封装 Headscale 用户查询/创建（`u-<slug>-<hash8>` + 兼容解析 `uint64` `user.id`）、10 分钟单次 Pre-Auth Key 签发、按账号归属校验并删除离线节点。

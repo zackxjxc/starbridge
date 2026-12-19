@@ -1,6 +1,6 @@
-/// Windows jobs own the complete FRP/SSHD child tree, including sshd-session children.
+/// Windows jobs own the managed tailscaled child tree.
 /// Closing this non-inherited handle on process death releases all app-owned services.
-pub(super) struct ProcessJob {
+pub struct ProcessJob {
     #[cfg(windows)] handle: usize,
 }
 
