@@ -166,8 +166,8 @@ jobs:
       - name: Check cross-compiled macOS client and MCP binaries
         if: matrix.client && matrix.rust_target != ''
         run: |
-          lipo -verify_arch "${{ matrix.macos_arch }}" "target/${{ matrix.rust_target }}/release/starbridge-client"
-          lipo -verify_arch "${{ matrix.macos_arch }}" "target/${{ matrix.rust_target }}/release/starbridge-mcp"
+          lipo "target/${{ matrix.rust_target }}/release/starbridge-client" -verify_arch "${{ matrix.macos_arch }}"
+          lipo "target/${{ matrix.rust_target }}/release/starbridge-mcp" -verify_arch "${{ matrix.macos_arch }}"
       - name: Fetch and verify Tailscale client runtime
         if: matrix.client
         run: python tools/fetch_runtime.py --manifest '${{ matrix.manifest }}' --output state/runtime
