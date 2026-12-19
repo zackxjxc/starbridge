@@ -634,7 +634,7 @@ pub async fn execute_ssh_command(
 
     let hint = if exit_code == Some(255) && stderr.contains("Permission denied") {
         Some(format!(
-            "远端设备「{display_name}」拒绝了免密公钥认证。请先在 StarBridge 客户端点击「打开 SSH」手动验证登录，或将本机 ~/.ssh/id_*.pub 公钥写入目标机的 ~/.ssh/authorized_keys。"
+            "远端设备「{display_name}」拒绝了免密公钥认证。请确认双方均已登录同一 StarBridge 账号并升级至支持内置 SSHD 的版本，等待几秒公钥同步后再重试。"
         ))
     } else {
         None
@@ -653,12 +653,14 @@ pub async fn execute_ssh_command(
     })
 }
 
+const MCP_SERVER_INSTRUCTIONS: &str = "StarBridge connects your own computers (Windows/macOS/Linux) over an encrypted peer-to-peer mesh with passwordless embedded SSH. When the user asks to run commands, build, test, inspect files, or check status on another computer (e.g. a Mac, home PC, or office machine), call `list_devices` first to discover online devices, their OS, notes, and connection modes, then call `ssh_exec` targeting the matched device name or peer_id.";
+
 pub fn tools_list_result() -> Value {
     json!({
         "tools": [
             {
                 "name": "list_devices",
-                "description": "列出当前账号组网下的本机与所有远端设备（含业务名称、备注、系统类型、在线状态、仅限直连属性与默认 SSH 用户名）。",
+                "description": "列出当前 StarBridge 账号下所有在线/离线电脑（含业务名称、备注、OS 系统类型、内网/公网直连或中转状态与延迟）。当用户要求连接另一台电脑（如 Mac、公司机、家里电脑）执行编译、测试或排查任务时，请先调用此工具确认目标设备名称与在线状态。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
@@ -667,21 +669,21 @@ pub fn tools_list_result() -> Value {
             },
             {
                 "name": "ssh_exec",
-                "description": "通过 StarBridge 组网在指定远端设备上非交互执行 Shell 命令并返回退出码与标准输出/错误。",
+                "description": "通过 StarBridge 加密通道在用户的另一台远端电脑上免密执行 Shell 命令（如编译构建、运行测试、查看文件/日志、检查环境）并返回退出码与标准输出/错误。如不确定目标设备名，请先调用 list_devices 获取 name 或 peer_id。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "device": {
                             "type": "string",
-                            "description": "目标设备的业务名称（如 \"侠客喵\"）或底层 peer_id（如 \"win-9c4e12\"）"
+                            "description": "目标设备的业务名称（如 \"公司 Mac\"）或底层 peer_id（由 list_devices 返回）"
                         },
                         "command": {
                             "type": "string",
-                            "description": "要在远端执行的命令"
+                            "description": "要在远端电脑执行的 Shell 命令"
                         },
                         "ssh_user": {
                             "type": "string",
-                            "description": "可选：覆盖该设备已保存的默认 ssh_user（均未配置时回退本机当前系统用户名）"
+                            "description": "可选：覆盖 SSH 用户名（内置 SSHD 模式下可省略，默认自动免密登录）"
                         },
                         "port": {
                             "type": "integer",
@@ -736,7 +738,8 @@ pub async fn handle_jsonrpc_message(
                     "serverInfo": {
                         "name": "starbridge-mcp",
                         "version": env!("CARGO_PKG_VERSION")
-                    }
+                    },
+                    "instructions": MCP_SERVER_INSTRUCTIONS
                 }
             }))
         }
