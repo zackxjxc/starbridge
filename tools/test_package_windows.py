@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
+import fetch_runtime
 import package_windows
 
 
@@ -138,6 +139,54 @@ class PortablePackageTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "缺少 MCP 组件"):
             self.package()
         self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
+
+    def test_corrupted_cache_is_replaced_atomically_via_part_file(self):
+        payload = b"valid-tailscale-msi-payload"
+        expected_hash = hashlib.sha256(payload).hexdigest()
+        artifact = {
+            "name": "tailscale",
+            "version": "1.106.6",
+            "platform": "windows-x86_64",
+            "url": "https://example.test/tailscale-setup-1.106.6-amd64.msi",
+            "sha256": expected_hash,
+        }
+        cached = self.cache / "tailscale-setup-1.106.6-amd64.msi"
+        cached.write_bytes(b"")  # 模拟上次下载卡死留下的 0 字节残缺文件
+
+        seen_destinations = []
+
+        def fake_download(url: str, destination: Path) -> None:
+            seen_destinations.append(destination.name)
+            self.assertTrue(destination.name.endswith(".part"))
+            destination.write_bytes(payload)
+
+        with patch.object(fetch_runtime, "download_file", side_effect=fake_download), contextlib.redirect_stdout(io.StringIO()):
+            archive, actual = fetch_runtime.ensure_verified_archive(artifact, self.cache)
+
+        self.assertEqual(seen_destinations, ["tailscale-setup-1.106.6-amd64.msi.part"])
+        self.assertEqual(archive, cached)
+        self.assertEqual(actual, expected_hash)
+        self.assertEqual(cached.read_bytes(), payload)
+        self.assertFalse(cached.with_suffix(cached.suffix + ".part").exists())
+
+    def test_mismatched_download_cleans_part_without_creating_cache_file(self):
+        artifact = {
+            "name": "tailscale",
+            "version": "1.106.6",
+            "platform": "windows-x86_64",
+            "url": "https://example.test/bad.msi",
+            "sha256": "a" * 64,
+        }
+
+        def fake_download(url: str, destination: Path) -> None:
+            destination.write_bytes(b"corrupted-download")
+
+        with patch.object(fetch_runtime, "download_file", side_effect=fake_download), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(SystemExit, "SHA-256 校验失败"):
+                fetch_runtime.ensure_verified_archive(artifact, self.cache)
+
+        self.assertFalse((self.cache / "bad.msi").exists())
+        self.assertFalse((self.cache / "bad.msi.part").exists())
 
 
 if __name__ == "__main__":

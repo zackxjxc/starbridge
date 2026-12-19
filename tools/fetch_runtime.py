@@ -94,6 +94,81 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _read_msiexec_log_tail(log_path: Path, max_chars: int = 2000) -> str:
+    if not log_path.is_file():
+        return ""
+    raw = log_path.read_bytes()
+    for encoding in ("utf-16", "utf-8", "mbcs", "latin-1"):
+        try:
+            text = raw.decode(encoding)
+            return text[-max_chars:].strip()
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return ""
+
+
+def download_file(url: str, destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    curl = (shutil.which("curl.exe") if sys.platform == "win32" else None) or shutil.which("curl")
+    if curl:
+        cmd = [
+            curl,
+            "--fail",
+            "--location",
+            "--continue-at",
+            "-",
+            "--retry",
+            "3",
+            "--retry-delay",
+            "2",
+            "--connect-timeout",
+            "20",
+            "--speed-limit",
+            "1024",
+            "--speed-time",
+            "30",
+            "-o",
+            str(destination),
+            url,
+        ]
+        res = subprocess.run(cmd)
+        if res.returncode == 0 and destination.is_file():
+            return
+        raise SystemExit(f"下载失败 ({url}, curl exit {res.returncode})")
+
+    try:
+        with urllib.request.urlopen(url, timeout=60) as response, destination.open("wb") as out:
+            shutil.copyfileobj(response, out, length=256 * 1024)
+    except Exception as exc:
+        destination.unlink(missing_ok=True)
+        raise SystemExit(f"下载失败 ({url}): {exc}") from exc
+
+
+def ensure_verified_archive(artifact: dict[str, str], cache: Path) -> tuple[Path, str]:
+    cache.mkdir(parents=True, exist_ok=True)
+    archive = cache / Path(urlparse(artifact["url"]).path).name
+    expected = artifact["sha256"].lower()
+
+    if archive.exists():
+        actual = sha256(archive)
+        if actual.lower() == expected:
+            return archive, actual
+        print(f"检测到损坏或不完整缓存，删除重下: {archive}")
+        archive.unlink(missing_ok=True)
+
+    part = archive.with_suffix(archive.suffix + ".part")
+    print(f"下载 {artifact['name']} -> {archive}")
+    download_file(artifact["url"], part)
+
+    actual = sha256(part)
+    if actual.lower() != expected:
+        part.unlink(missing_ok=True)
+        raise SystemExit(f"{artifact['name']} SHA-256 校验失败: 期望 {artifact['sha256']}，实际 {actual}")
+
+    part.replace(archive)
+    return archive, actual
+
+
 def extract_windows_msi(archive: Path, unpacked: Path) -> None:
     target = unpacked / "msi_extracted"
     seven_zip = shutil.which("7z") or shutil.which("7za")
@@ -105,6 +180,16 @@ def extract_windows_msi(archive: Path, unpacked: Path) -> None:
             text=True,
         )
         found = {p.name.lower() for p in target.rglob("*") if p.is_file()}
+        if res.returncode == 0 and not {"tailscaled.exe", "tailscale.exe"}.issubset(found):
+            for idx, cab in enumerate(sorted(p for p in target.rglob("*.cab") if p.is_file())):
+                cab_dir = target / f"cab_{idx}"
+                cab_dir.mkdir(parents=True, exist_ok=True)
+                subprocess.run(
+                    [seven_zip, "x", "-y", f"-o{cab_dir}", str(cab.resolve())],
+                    capture_output=True,
+                    text=True,
+                )
+            found = {p.name.lower() for p in target.rglob("*") if p.is_file()}
         if res.returncode == 0 and {"tailscaled.exe", "tailscale.exe"}.issubset(found):
             return
         shutil.rmtree(target, ignore_errors=True)
@@ -113,16 +198,20 @@ def extract_windows_msi(archive: Path, unpacked: Path) -> None:
         raise SystemExit("非 Windows 环境解包 MSI 需要先安装 7z")
 
     target.mkdir(parents=True, exist_ok=True)
+    log_path = unpacked / "msiexec.log"
     cmd = [
         "msiexec.exe",
         "/a",
         str(archive.resolve()),
         "/qn",
+        "/l*v",
+        str(log_path.resolve()),
         f"TARGETDIR={target.resolve()}",
     ]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
-        raise SystemExit(f"静态解包 Tailscale MSI 失败 (exit {res.returncode}): {res.stderr.strip()}")
+        detail = (res.stderr or res.stdout).strip() or _read_msiexec_log_tail(log_path)
+        raise SystemExit(f"静态解包 Tailscale MSI 失败 (exit {res.returncode}): {detail}")
 
 
 def verify_windows_authenticode(binaries: list[Path]) -> None:
@@ -159,6 +248,8 @@ def build_tailscale_go(unpacked: Path, version: str) -> Path:
     env["GOOS"] = "darwin"
     env["GOARCH"] = "arm64"
     env["CGO_ENABLED"] = "0"
+    env["GOTOOLCHAIN"] = "auto"
+    env["TS_PERMIT_TOOLCHAIN_MISMATCH"] = "1"
     ldflags = f"-s -w -X tailscale.com/version.longStamp={version} -X tailscale.com/version.shortStamp={version}"
 
     for target_name, pkg in (("tailscaled", "./cmd/tailscaled"), ("tailscale", "./cmd/tailscale")):
@@ -192,14 +283,7 @@ def resolve_tailscale_license(search_root: Path, version: str) -> bytes:
 
 def fetch(artifact: dict[str, str], cache: Path, output: Path) -> dict[str, str]:
     validate(artifact)
-    cache.mkdir(parents=True, exist_ok=True)
-    archive = cache / Path(urlparse(artifact["url"]).path).name
-    if not archive.exists():
-        print(f"下载 {artifact['name']} -> {archive}")
-        urllib.request.urlretrieve(artifact["url"], archive)
-    actual = sha256(archive)
-    if actual.lower() != artifact["sha256"].lower():
-        raise SystemExit(f"{artifact['name']} SHA-256 校验失败: 期望 {artifact['sha256']}，实际 {actual}")
+    archive, actual = ensure_verified_archive(artifact, cache)
 
     build_mode = artifact.get("build", "")
     with tempfile.TemporaryDirectory(prefix="starbridge-runtime-") as directory:
