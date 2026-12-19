@@ -35,3 +35,8 @@ StarBridge 采用「极简控制面网关 + 用户态隔离 `tailscaled` + 原�
 - 默认紧凑工具窗 `LogicalSize(480, 600)`（最小 `400×480`，可自由缩放并在跨屏 DPI 切换时自动校验复位）；
 - 支持 `tauri-plugin-autostart` 开机携带 `--minimized` 静默驻留托盘；macOS 进出托盘自动切换 `ActivationPolicy::Accessory` 与 `Regular`，无 Dock 残留图标；
 - 后台每 15 秒温和探测本机 `127.0.0.1:22`，未开启系统 SSH 服务时给出单行非侵入提示。
+
+## 5. 运维与 NAT 打洞兜底说明
+
+- 服务端默认仅需对外暴露控制面与 Headscale 的 HTTPS/TCP 端口，Headscale 直接复用 Tailscale 官方公共 DERP/STUN 列表（`https://controlplane.tailscale.com/derpmap/default`）即可完成常规 P2P 打洞，无需额外开放 UDP 端口。
+- **可选兜底**：如果将来在特定网络环境下（例如公司防火墙封禁标准 `3478/udp` 或跨境晚高峰丢包）频繁出现 P2P 打洞失败或「仅限直连」拦截，可在 Headscale 配置中开启内置 `derp.server` 并在云防火墙与服务器 `iptables` 额外开放一个高位 UDP STUN 端口作为自建报号节点，客户端与服务端代码无需任何修改。
