@@ -508,9 +508,26 @@ async fn tailscale_bootstrap(
         account.hs_user_name = Some(hs_user_name);
         account.hs_user_id = Some(hs_user_id);
 
+        let ssh_public_key = req.ssh_public_key.trim();
+        if !ssh_public_key.is_empty()
+            && (ssh_public_key.len() > 256
+                || ssh_public_key.chars().any(char::is_control)
+                || !ssh_public_key.starts_with("ssh-ed25519 "))
+        {
+            return Err(ApiError::bad_request("无效的 Ed25519 SSH 公钥格式"));
+        }
+
         if let Some(existing) = account.device_profiles.get_mut(peer_name) {
+            let mut changed = false;
             if existing.ssh_user.is_empty() && !ssh_user.is_empty() {
                 existing.ssh_user = ssh_user.to_string();
+                changed = true;
+            }
+            if !ssh_public_key.is_empty() && existing.ssh_public_key != ssh_public_key {
+                existing.ssh_public_key = ssh_public_key.to_string();
+                changed = true;
+            }
+            if changed {
                 existing.updated_at = now_unix();
             }
         } else {
@@ -524,6 +541,7 @@ async fn tailscale_bootstrap(
                     note: String::new(),
                     direct_only: false,
                     ssh_user: ssh_user.to_string(),
+                    ssh_public_key: ssh_public_key.to_string(),
                     updated_at: now_unix(),
                 },
             );
@@ -592,6 +610,11 @@ async fn update_device_profile(
             return Err(ApiError::conflict("同账号下已存在同名设备，请使用其他名称"));
         }
 
+        let preserved_pubkey = account
+            .device_profiles
+            .get(peer_name)
+            .map(|p| p.ssh_public_key.clone())
+            .unwrap_or_default();
         account.device_profiles.insert(
             peer_name.to_string(),
             DeviceProfile {
@@ -600,6 +623,7 @@ async fn update_device_profile(
                 note,
                 direct_only: req.direct_only,
                 ssh_user: ssh_user.to_string(),
+                ssh_public_key: preserved_pubkey,
                 updated_at: now_unix(),
             },
         );
@@ -983,6 +1007,7 @@ mod tests {
                 peer_name: "win-9c4e12".into(),
                 raw_hostname: "Zack的MacBook".into(),
                 ssh_user: "zack".into(),
+                ssh_public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIWinTestKey".into(),
                 request_pre_auth_key: true,
             })
             .send()
@@ -1006,6 +1031,7 @@ mod tests {
                 peer_name: "mac-3a7f08".into(),
                 raw_hostname: "Zack的MacBook".into(),
                 ssh_user: "zack".into(),
+                ssh_public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMacTestKey".into(),
                 request_pre_auth_key: false,
             })
             .send()
@@ -1056,6 +1082,10 @@ mod tests {
         assert_eq!(updated.profiles["mac-3a7f08"].display_name, "公司内网机");
         assert_eq!(updated.profiles["mac-3a7f08"].note, "RTX 4090 / 仅内网直连");
         assert!(updated.profiles["mac-3a7f08"].direct_only);
+        assert_eq!(
+            updated.profiles["mac-3a7f08"].ssh_public_key,
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMacTestKey"
+        );
 
         // 5. Seed Headscale nodes: one online node, one offline node for `侠客喵`, and a same-named offline node owned by `bob`.
         let _ = client
@@ -1065,6 +1095,7 @@ mod tests {
                 peer_name: "mac-3a7f08".into(),
                 raw_hostname: "BobMac".into(),
                 ssh_user: "bob".into(),
+                ssh_public_key: String::new(),
                 request_pre_auth_key: false,
             })
             .send()

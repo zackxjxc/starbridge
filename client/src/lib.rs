@@ -37,6 +37,7 @@ pub mod logging;
 pub mod mcp;
 pub mod process;
 pub mod secure_store;
+pub mod sshd;
 pub mod tailscale;
 
 const CLIENT_HTML: &str = include_str!("../../client-ui/index.html");
@@ -86,7 +87,6 @@ pub struct ClientSnapshot {
     pub last_username: String,
     pub network_state: String,
     pub last_error: Option<String>,
-    pub local_ssh_listening: bool,
     pub tun_fake_ip_detected: bool,
     pub self_device: SelfDeviceView,
     pub peers: Vec<PeerDeviceView>,
@@ -108,10 +108,10 @@ struct AppInner {
     live_status: Option<tailscale::ParsedTailscaleStatus>,
     network_state: String,
     last_error: Option<String>,
-    local_ssh_listening: bool,
     control_url: String,
     tun_fake_ip_detected: bool,
     bootstrapped_peers: HashSet<String>,
+    client_pubkey: String,
 }
 
 #[derive(Clone)]
@@ -121,6 +121,7 @@ pub struct ClientApp {
     http: reqwest::Client,
     inner: Arc<RwLock<AppInner>>,
     supervisor: Arc<Mutex<tailscale::TailscaleSupervisor>>,
+    sshd: Arc<Mutex<Option<sshd::EmbeddedSshd>>>,
     wakeup: Arc<Notify>,
     shutting_down: Arc<AtomicBool>,
     tasks_started: Arc<AtomicBool>,
@@ -175,11 +176,6 @@ impl IntoResponse for ClientError {
         )
             .into_response()
     }
-}
-
-pub fn probe_local_ssh_port() -> bool {
-    let addr: SocketAddr = "127.0.0.1:22".parse().expect("valid loopback addr");
-    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
 }
 
 /// 判断 IP 是否属于代理软件 TUN Fake-IP 常用段 `198.18.0.0/15`（RFC 2544）。
@@ -252,6 +248,7 @@ impl ClientApp {
         }
 
         let local_id = identity::load_or_init_identity(&root).await?;
+        let (_, client_pubkey) = sshd::load_or_create_client_key(&root).await?;
         let session = secure_store::load_session(&root).await.unwrap_or(None);
         if let Some(saved) = &session {
             if config.server_url.is_empty() {
@@ -291,12 +288,13 @@ impl ClientApp {
                 live_status: None,
                 network_state,
                 last_error: None,
-                local_ssh_listening: true,
                 control_url: String::new(),
                 tun_fake_ip_detected: false,
                 bootstrapped_peers: HashSet::new(),
+                client_pubkey,
             })),
             supervisor: Arc::new(Mutex::new(supervisor)),
+            sshd: Arc::new(Mutex::new(None)),
             wakeup: Arc::new(Notify::new()),
             shutting_down: Arc::new(AtomicBool::new(false)),
             tasks_started: Arc::new(AtomicBool::new(false)),
@@ -308,18 +306,9 @@ impl ClientApp {
             return;
         }
 
-        let ssh_probe_app = self.clone();
+        let sshd_app = self.clone();
         tokio::spawn(async move {
-            loop {
-                if ssh_probe_app.shutting_down.load(Ordering::Acquire) {
-                    break;
-                }
-                let listening = tokio::task::spawn_blocking(probe_local_ssh_port)
-                    .await
-                    .unwrap_or(false);
-                ssh_probe_app.inner.write().await.local_ssh_listening = listening;
-                tokio::time::sleep(Duration::from_secs(15)).await;
-            }
+            sshd_app.ensure_embedded_sshd().await;
         });
 
         let watchdog_app = self.clone();
@@ -552,16 +541,66 @@ impl ClientApp {
         resp.json::<T>().await.map_err(ClientError::network)
     }
 
+    async fn collect_authorized_keys(&self) -> HashSet<String> {
+        let guard = self.inner.read().await;
+        let mut keys = HashSet::new();
+        if let Some(norm) = sshd::normalize_openssh_pubkey(&guard.client_pubkey) {
+            keys.insert(norm);
+        }
+        for prof in guard.profiles.values() {
+            if let Some(norm) = sshd::normalize_openssh_pubkey(&prof.ssh_public_key) {
+                keys.insert(norm);
+            }
+        }
+        keys
+    }
+
+    async fn sync_sshd_authorized_keys(&self) {
+        let keys = self.collect_authorized_keys().await;
+        if let Some(server) = self.sshd.lock().await.as_ref() {
+            server.update_authorized_keys(keys).await;
+        }
+    }
+
+    async fn ensure_embedded_sshd(&self) {
+        let mut guard = self.sshd.lock().await;
+        if guard.is_some() {
+            return;
+        }
+        let keys = self.collect_authorized_keys().await;
+        let addr: SocketAddr = format!("127.0.0.1:{}", starbridge_protocol::EMBEDDED_SSH_PORT)
+            .parse()
+            .expect("valid embedded sshd loopback addr");
+        match sshd::EmbeddedSshd::start(&self.root, addr, keys).await {
+            Ok(server) => {
+                *guard = Some(server);
+            }
+            Err(err) => {
+                tracing::warn!(%addr, %err, "启动内置 SSHD 失败（可能已有另一实例占用该端口）");
+            }
+        }
+    }
+
     async fn call_bootstrap(
         &self,
         session: &secure_store::SavedSession,
         peer_name: &str,
         request_pre_auth_key: bool,
     ) -> Result<TailscaleBootstrapResponse, ClientError> {
+        let client_pubkey = {
+            let mut guard = self.inner.write().await;
+            if guard.client_pubkey.is_empty() {
+                if let Ok((_, pk)) = sshd::load_or_create_client_key(&self.root).await {
+                    guard.client_pubkey = pk;
+                }
+            }
+            guard.client_pubkey.clone()
+        };
         let req = TailscaleBootstrapRequest {
             peer_name: peer_name.to_string(),
             raw_hostname: identity::raw_hostname(),
-            ssh_user: identity::current_ssh_user(),
+            ssh_user: starbridge_protocol::EMBEDDED_SSH_USER.to_string(),
+            ssh_public_key: client_pubkey,
             request_pre_auth_key,
         };
         let resp = self
@@ -587,6 +626,7 @@ impl ClientApp {
             guard.tun_fake_ip_detected = detected_fake_ip;
             guard.bootstrapped_peers.insert(peer_name.to_string());
         }
+        self.sync_sshd_authorized_keys().await;
         Ok(boot)
     }
 
@@ -608,6 +648,7 @@ impl ClientApp {
         let data: DeviceProfilesResponse = Self::parse_api_response(resp).await?;
         let _ = tailscale::write_cached_profiles(&self.root, &data.profiles).await;
         self.inner.write().await.profiles = data.profiles;
+        self.sync_sshd_authorized_keys().await;
         Ok(())
     }
 
@@ -730,7 +771,6 @@ impl ClientApp {
             last_username: guard.config.last_username.clone(),
             network_state: guard.network_state.clone(),
             last_error: guard.last_error.clone(),
-            local_ssh_listening: guard.local_ssh_listening,
             tun_fake_ip_detected: guard.tun_fake_ip_detected,
             self_device,
             peers,
@@ -843,6 +883,10 @@ impl ClientApp {
         }
         self.supervisor.lock().await.logout_and_cleanup().await;
         let _ = tokio::fs::remove_file(self.root.join(tailscale::PING_PROBES_JSON_FILE)).await;
+        sshd::remove_keys(&self.root).await;
+        if let Some(server) = self.sshd.lock().await.as_ref() {
+            server.update_authorized_keys(HashSet::new()).await;
+        }
         {
             let mut guard = self.inner.write().await;
             guard.session = None;
@@ -850,6 +894,7 @@ impl ClientApp {
             guard.ping_probes.clear();
             guard.live_status = None;
             guard.bootstrapped_peers.clear();
+            guard.client_pubkey.clear();
             guard.network_state = "offline".into();
             guard.last_error = None;
         }
@@ -926,28 +971,15 @@ impl ClientApp {
     }
 
     pub async fn open_ssh(&self, form: OpenSshForm) -> Result<(), ClientError> {
-        let (display_name, ssh_user) = {
+        let display_name = {
             let guard = self.inner.read().await;
             if guard.session.is_none() {
                 return Err(ClientError::unauthorized("请先登录账号"));
             }
             let prof = guard.profiles.get(form.peer_name.trim());
-            let display_name = prof
-                .map(|p| p.display_name.clone())
+            prof.map(|p| p.display_name.clone())
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| form.peer_name.trim().to_string());
-            let ssh_user = form
-                .ssh_user
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| {
-                    prof.map(|p| p.ssh_user.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                })
-                .unwrap_or_else(identity::current_ssh_user);
-            (display_name, ssh_user)
+                .unwrap_or_else(|| form.peer_name.trim().to_string())
         };
 
         let ssh_exe = mcp::locate_system_ssh();
@@ -956,12 +988,15 @@ impl ClientApp {
             return Err(ClientError::bad_request(err.to_string()));
         }
         let mcp_exe = mcp::locate_mcp_binary().map_err(ClientError::internal)?;
+        let (key_path, _) = sshd::load_or_create_client_key(&self.root)
+            .await
+            .map_err(ClientError::internal)?;
         launch_system_ssh_terminal(
             &ssh_exe,
             &mcp_exe,
             self.explicit_data_dir.as_deref(),
+            &key_path,
             &display_name,
-            &ssh_user,
             form.peer_name.trim(),
         )
         .map_err(|err| {
@@ -972,28 +1007,17 @@ impl ClientApp {
 
     /// 生成连接单台远端设备的 SSH 命令行（供单设备行「复制 SSH 命令」按钮使用）。
     pub async fn ssh_command(&self, form: OpenSshForm) -> Result<String, ClientError> {
-        let ssh_user = {
-            let guard = self.inner.read().await;
-            if guard.session.is_none() {
-                return Err(ClientError::unauthorized("请先登录账号"));
-            }
-            let prof = guard.profiles.get(form.peer_name.trim());
-            form.ssh_user
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| {
-                    prof.map(|p| p.ssh_user.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                })
-                .unwrap_or_else(identity::current_ssh_user)
-        };
+        if self.inner.read().await.session.is_none() {
+            return Err(ClientError::unauthorized("请先登录账号"));
+        }
         let mcp_exe = mcp::locate_mcp_binary().map_err(ClientError::internal)?;
+        let (key_path, _) = sshd::load_or_create_client_key(&self.root)
+            .await
+            .map_err(ClientError::internal)?;
         build_single_device_ssh_command(
             &mcp_exe,
             self.explicit_data_dir.as_deref(),
-            &ssh_user,
+            &key_path,
             form.peer_name.trim(),
         )
         .map_err(|err| ClientError::bad_request(err.to_string()))
@@ -1223,6 +1247,9 @@ impl ClientApp {
     pub async fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
         self.wakeup.notify_waiters();
+        if let Some(mut server) = self.sshd.lock().await.take() {
+            server.stop();
+        }
         self.supervisor.lock().await.stop().await;
     }
 }

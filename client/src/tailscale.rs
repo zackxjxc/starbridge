@@ -1071,6 +1071,7 @@ mod tests {
                 note: "公司开发机".into(),
                 direct_only: true,
                 ssh_user: "zack".into(),
+                ssh_public_key: String::new(),
                 updated_at: 1_800_000_000,
             },
         );

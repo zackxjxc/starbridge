@@ -23,8 +23,11 @@ clap.workspace = true
 directories = "6"
 file-rotate = "0.9"
 fs2 = "0.4"
+portable-pty = "0.9"
 rand.workspace = true
 reqwest.workspace = true
+russh = { version = "0.66", default-features = false, features = ["ring"] }
+russh-sftp = "4.0"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

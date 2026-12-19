@@ -1,11 +1,11 @@
 // Headscale static ACL policy for StarBridge:
-// Enforce per-user isolation (`autogroup:self`) and restrict traffic strictly to SSH (`tcp:22`).
+// Enforce per-user isolation (`autogroup:self`) and restrict traffic strictly to embedded SSH (`tcp:2222`).
 {
   "grants": [
     {
       "src": ["autogroup:member"],
       "dst": ["autogroup:self"],
-      "ip": ["tcp:22"]
+      "ip": ["tcp:2222"]
     }
   ]
 }

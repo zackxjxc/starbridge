@@ -5,6 +5,9 @@ use std::{
 };
 use uuid::Uuid;
 
+pub const EMBEDDED_SSH_PORT: u16 = 2222;
+pub const EMBEDDED_SSH_USER: &str = "starbridge";
+
 pub fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -69,6 +72,8 @@ pub struct DeviceProfile {
     pub direct_only: bool,
     #[serde(default)]
     pub ssh_user: String,
+    #[serde(default)]
+    pub ssh_public_key: String,
     pub updated_at: u64,
 }
 
@@ -76,7 +81,10 @@ pub struct DeviceProfile {
 pub struct TailscaleBootstrapRequest {
     pub peer_name: String,
     pub raw_hostname: String,
+    #[serde(default)]
     pub ssh_user: String,
+    #[serde(default)]
+    pub ssh_public_key: String,
     pub request_pre_auth_key: bool,
 }
 
@@ -136,6 +144,7 @@ mod tests {
                 note: "开发与测试环境".into(),
                 direct_only: true,
                 ssh_user: "zack".into(),
+                ssh_public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey starbridge".into(),
                 updated_at: 1_800_000_000,
             },
         );

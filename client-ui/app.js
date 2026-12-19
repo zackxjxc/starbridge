@@ -217,10 +217,7 @@
 
   function renderInlineEditor(peerName, isOfflinePeer) {
     return `<form class="inline-editor" data-form="edit-profile" data-peer="${esc(peerName)}" autocomplete="off">
-      <div class="editor-grid">
-        <input class="inline-input" name="display_name" type="text" maxlength="64" autocomplete="off" spellcheck="false" placeholder="${esc(t('业务名称'))}" aria-label="${esc(t('业务名称'))}" value="${esc(ui.editDraft.display_name)}" required>
-        <input class="inline-input" name="ssh_user" type="text" maxlength="64" autocomplete="off" spellcheck="false" placeholder="${esc(t('SSH 用户名'))}" aria-label="${esc(t('SSH 用户名'))}" value="${esc(ui.editDraft.ssh_user)}">
-      </div>
+      <input class="inline-input" name="display_name" type="text" maxlength="64" autocomplete="off" spellcheck="false" placeholder="${esc(t('业务名称'))}" aria-label="${esc(t('业务名称'))}" value="${esc(ui.editDraft.display_name)}" required>
       <input class="inline-input" name="note" type="text" maxlength="120" autocomplete="off" spellcheck="false" placeholder="${esc(t('选填备注（如用途/环境，供 AI 参考）'))}" aria-label="${esc(t('选填备注（如用途/环境，供 AI 参考）'))}" value="${esc(ui.editDraft.note)}">
       <div class="editor-actions">
         ${isOfflinePeer
@@ -266,7 +263,6 @@
                   <input type="checkbox" data-action="toggle-direct" data-peer="${esc(peer.peer_name)}" ${peer.direct_only ? 'checked' : ''}>
                   <span>${esc(t('仅限直连'))}</span>
                 </label>
-                <span>SSH: ${esc(peer.ssh_user)}</span>
               </div>
               <div class="peer-buttons">
                 <button type="button" class="btn btn-sm" data-action="edit-peer" data-peer="${esc(peer.peer_name)}" title="${esc(t('编辑'))}" aria-label="${esc(t('编辑'))}">&#9998; ${esc(t('编辑'))}</button>
@@ -300,7 +296,6 @@
         ${editingSelf ? renderInlineEditor(selfDev.peer_name, false) : ''}
       </section>
       ${s.tun_fake_ip_detected ? `<div id="fake-ip-notice" class="gentle-banner" role="status">${esc(t('检测到代理软件 TUN (Fake-IP) 劫持了服务器域名，建议在代理软件中将控制面与 Headscale 域名设为直连 (DIRECT / fake-ip-filter)'))}</div>` : ''}
-      ${!s.local_ssh_listening ? `<div id="ssh-port-notice" class="gentle-banner" role="status">${esc(t('本机 SSH 服务 (22 端口) 未开启，其他设备暂无法连入本机'))}</div>` : ''}
       ${errText ? `<div class="alert" role="alert" style="margin:8px 14px 0">${esc(errText)}</div>` : ''}
       <section class="device-list">${peersHtml}</section>
       <footer class="bottom-bar">

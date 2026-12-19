@@ -53,7 +53,7 @@ class ServerPackageTests(unittest.TestCase):
                     },
                 )
                 self.assertEqual(files[f"StarBridge-server/starbridge-server{suffix}"], b"fixture-server")
-                self.assertIn(b"tcp:22", files["StarBridge-server/deploy/headscale/policy.hujson"])
+                self.assertIn(b"tcp:2222", files["StarBridge-server/deploy/headscale/policy.hujson"])
                 self.assertFalse(any("frps" in name for name in files))
 
     def test_existing_release_is_not_overwritten(self):

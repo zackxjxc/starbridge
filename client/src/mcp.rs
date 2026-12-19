@@ -552,8 +552,14 @@ pub async fn execute_ssh_command(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .unwrap_or(profile_ssh_user);
-    let port = args.port.unwrap_or(22);
+        .unwrap_or_else(|| {
+            if profile_ssh_user.is_empty() {
+                starbridge_protocol::EMBEDDED_SSH_USER.to_string()
+            } else {
+                profile_ssh_user
+            }
+        });
+    let port = args.port.unwrap_or(starbridge_protocol::EMBEDDED_SSH_PORT);
     if port == 0 {
         anyhow::bail!("无效的 SSH 端口: 0");
     }
@@ -570,8 +576,15 @@ pub async fn execute_ssh_command(
         return Err(err);
     }
 
+    let client_key = crate::sshd::client_private_key_path(data_root);
     let mut cmd = Command::new(&ssh_bin);
     crate::tailscale::clear_proxy_env(&mut cmd);
+    if client_key.is_file() {
+        cmd.arg("-i")
+            .arg(&client_key)
+            .arg("-o")
+            .arg("IdentitiesOnly=yes");
+    }
     cmd.arg("-o")
         .arg("BatchMode=yes")
         .arg("-o")
@@ -672,8 +685,8 @@ pub fn tools_list_result() -> Value {
                         },
                         "port": {
                             "type": "integer",
-                            "description": "可选：远端 SSH 端口，默认 22",
-                            "default": 22,
+                            "description": "可选：远端内置 SSHD 端口，默认 2222",
+                            "default": 2222,
                             "minimum": 1,
                             "maximum": 65535
                         },
@@ -917,6 +930,7 @@ mod tests {
                 note: String::new(),
                 direct_only: false,
                 ssh_user: "zack".into(),
+                ssh_public_key: String::new(),
                 updated_at: 1,
             },
         );
@@ -928,6 +942,7 @@ mod tests {
                 note: "公司内网开发机".into(),
                 direct_only: true,
                 ssh_user: "admin".into(),
+                ssh_public_key: String::new(),
                 updated_at: 2,
             },
         );
