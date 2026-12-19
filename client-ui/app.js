@@ -28,6 +28,13 @@
   };
 
   let toastTimer = null;
+  let lastSnapshotKey = '';
+
+  function isEditingInput() {
+    const el = document.activeElement;
+    if (!el || !(el instanceof HTMLElement)) return false;
+    return el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable;
+  }
 
   async function callBackend(command, payload) {
     if (hasTauri) {
@@ -175,7 +182,7 @@
     const errText = ui.errorSource ? i18n.message(ui.errorSource) : '';
 
     return `<main class="auth-page">
-      <form class="auth-card" data-form="auth" novalidate>
+      <form class="auth-card" data-form="auth" autocomplete="off" novalidate>
         <div class="auth-head">
           <h1>${esc(isReg ? t('注册账号') : t('登录'))}</h1>
           <p>${esc(t('连接自有控制面，免管理员后台常驻组网'))}</p>
@@ -183,19 +190,19 @@
         ${errText ? `<div class="alert" role="alert">${esc(errText)}</div>` : ''}
         <div class="field">
           <label for="auth-server-url">${esc(t('服务器 URL'))}</label>
-          <input id="auth-server-url" name="server_url" type="url" autocomplete="url" placeholder="https://your-server.example.com" value="${esc(ui.authDraft.server_url)}" required>
+          <input id="auth-server-url" name="server_url" type="url" autocomplete="off" spellcheck="false" placeholder="https://your-server.example.com" value="${esc(ui.authDraft.server_url)}" required>
         </div>
         <div class="field">
           <label for="auth-username">${esc(t('用户名'))}</label>
-          <input id="auth-username" name="username" type="text" autocomplete="username" value="${esc(ui.authDraft.username)}" required>
+          <input id="auth-username" name="username" type="text" autocomplete="off" spellcheck="false" value="${esc(ui.authDraft.username)}" required>
         </div>
         <div class="field">
           <label for="auth-password">${esc(t('密码'))}</label>
-          <input id="auth-password" name="password" type="password" autocomplete="${isReg ? 'new-password' : 'current-password'}" value="${esc(ui.authDraft.password)}" required>
+          <input id="auth-password" name="password" type="password" autocomplete="off" spellcheck="false" value="${esc(ui.authDraft.password)}" required>
         </div>
         ${isReg ? `<div class="field">
           <label for="auth-confirm">${esc(t('确认密码'))}</label>
-          <input id="auth-confirm" name="confirm_password" type="password" autocomplete="new-password" value="${esc(ui.authDraft.confirm_password)}" required>
+          <input id="auth-confirm" name="confirm_password" type="password" autocomplete="off" spellcheck="false" value="${esc(ui.authDraft.confirm_password)}" required>
         </div>` : ''}
         <button type="submit" class="btn btn-primary" ${ui.busy ? 'disabled' : ''}>${esc(isReg ? t('注册账号') : t('登录'))}</button>
         <div class="auth-foot">
@@ -209,12 +216,12 @@
   }
 
   function renderInlineEditor(peerName, isOfflinePeer) {
-    return `<form class="inline-editor" data-form="edit-profile" data-peer="${esc(peerName)}">
+    return `<form class="inline-editor" data-form="edit-profile" data-peer="${esc(peerName)}" autocomplete="off">
       <div class="editor-grid">
-        <input class="inline-input" name="display_name" type="text" maxlength="64" placeholder="${esc(t('业务名称'))}" aria-label="${esc(t('业务名称'))}" value="${esc(ui.editDraft.display_name)}" required>
-        <input class="inline-input" name="ssh_user" type="text" maxlength="64" placeholder="${esc(t('SSH 用户名'))}" aria-label="${esc(t('SSH 用户名'))}" value="${esc(ui.editDraft.ssh_user)}">
+        <input class="inline-input" name="display_name" type="text" maxlength="64" autocomplete="off" spellcheck="false" placeholder="${esc(t('业务名称'))}" aria-label="${esc(t('业务名称'))}" value="${esc(ui.editDraft.display_name)}" required>
+        <input class="inline-input" name="ssh_user" type="text" maxlength="64" autocomplete="off" spellcheck="false" placeholder="${esc(t('SSH 用户名'))}" aria-label="${esc(t('SSH 用户名'))}" value="${esc(ui.editDraft.ssh_user)}">
       </div>
-      <input class="inline-input" name="note" type="text" maxlength="120" placeholder="${esc(t('选填备注（如用途/环境，供 AI 参考）'))}" aria-label="${esc(t('选填备注（如用途/环境，供 AI 参考）'))}" value="${esc(ui.editDraft.note)}">
+      <input class="inline-input" name="note" type="text" maxlength="120" autocomplete="off" spellcheck="false" placeholder="${esc(t('选填备注（如用途/环境，供 AI 参考）'))}" aria-label="${esc(t('选填备注（如用途/环境，供 AI 参考）'))}" value="${esc(ui.editDraft.note)}">
       <div class="editor-actions">
         ${isOfflinePeer
           ? `<button type="button" class="btn btn-sm btn-danger" data-action="delete-peer" data-peer="${esc(peerName)}">${esc(t('移除离线设备'))}</button>`
@@ -309,6 +316,11 @@
   function render() {
     const app = document.getElementById('app');
     app.setAttribute('aria-busy', ui.state ? 'false' : 'true');
+    const active = document.activeElement;
+    const focusId = active && active instanceof HTMLElement && active.id ? active.id : '';
+    const selStart = active && active instanceof HTMLInputElement ? active.selectionStart : null;
+    const selEnd = active && active instanceof HTMLInputElement ? active.selectionEnd : null;
+
     if (!ui.state) {
       app.innerHTML = `<div class="shell">${renderHeader()}</div>`;
       renderLanguageMenu();
@@ -317,10 +329,25 @@
     const content = ui.state.logged_in ? renderMainPage() : renderAuthPage();
     app.innerHTML = `<div class="shell">${renderHeader()}${content}</div>`;
     renderLanguageMenu();
+
+    if (focusId) {
+      const nextEl = document.getElementById(focusId);
+      if (nextEl && typeof nextEl.focus === 'function') {
+        nextEl.focus({ preventScroll: true });
+        if (nextEl instanceof HTMLInputElement && selStart !== null && selEnd !== null) {
+          try {
+            nextEl.setSelectionRange(selStart, selEnd);
+          } catch {
+            // Some input types (e.g. checkbox) do not support selection range.
+          }
+        }
+      }
+    }
   }
 
   function applySnapshot(snap) {
     ui.state = snap;
+    lastSnapshotKey = JSON.stringify(snap);
     if (snap.version && !ui.version) ui.version = snap.version;
     if (!snap.logged_in) {
       if (!ui.authTouchedUrl && snap.server_url) ui.authDraft.server_url = snap.server_url;
@@ -335,8 +362,11 @@
     try {
       const health = await callBackend('client_probe_server', { form: { server_url: trimmed } });
       if (ui.state) {
-        ui.state.allow_registration = Boolean(health.allow_registration);
-        render();
+        const nextAllow = Boolean(health.allow_registration);
+        if (ui.state.allow_registration !== nextAllow) {
+          ui.state.allow_registration = nextAllow;
+          render();
+        }
       }
     } catch {
       // Probe failure will surface explicitly when user submits auth form.
@@ -552,6 +582,17 @@
     if (ev.key === 'Escape' && ui.menuOpen) {
       ui.menuOpen = false;
       render();
+      return;
+    }
+    if ((ev.ctrlKey || ev.metaKey) && String(ev.key || '').toLowerCase() === 'a' && !isEditingInput()) {
+      ev.preventDefault();
+    }
+  });
+
+  document.addEventListener('contextmenu', (ev) => {
+    const target = ev.target;
+    if (!(target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)) {
+      ev.preventDefault();
     }
   });
 
@@ -629,9 +670,12 @@
   });
 
   async function refreshState() {
-    if (ui.busy || ui.editingPeer) return;
+    if (ui.busy || ui.editingPeer || isEditingInput()) return;
+    if (ui.state && !ui.state.logged_in) return;
     try {
       const snap = await callBackend('client_state');
+      const nextKey = JSON.stringify(snap);
+      if (nextKey === lastSnapshotKey) return;
       applySnapshot(snap);
       render();
     } catch {

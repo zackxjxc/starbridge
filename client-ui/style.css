@@ -47,9 +47,20 @@
 }
 
 * { box-sizing: border-box; }
-html, body, #app { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+html, body, #app {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+}
 [hidden] { display: none !important; }
 button, input { font: inherit; color: inherit; }
+input, textarea {
+  user-select: text;
+  -webkit-user-select: text;
+}
 button { cursor: pointer; }
 button:disabled { opacity: 0.46; cursor: default; }
 :focus-visible { outline: 2px solid var(--main); outline-offset: 2px; }
