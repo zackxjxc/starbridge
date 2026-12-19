@@ -115,14 +115,6 @@ async function main() {
     ? replaceOnce(css, /^\/\* starbridge-brand:start[^\n]*[\s\S]*?\/\* starbridge-brand:end \*\//m, brand, 'client brand block')
     : replaceOnce(css, /^\.brand-mark \{[^\n]+\}/m, brand, 'client brand rule'));
   outputs.set('client-ui/index.html', withFavicon(fs.readFileSync(path.join(repo, 'client-ui/index.html'), 'utf8')));
-  let admin = withFavicon(fs.readFileSync(path.join(repo, 'admin-ui/index.html'), 'utf8'));
-  admin = admin.includes('/* starbridge-brand:start')
-    ? replaceOnce(admin, /^    \/\* starbridge-brand:start[^\n]*[\s\S]*?\/\* starbridge-brand:end \*\//m, adminBrand, 'admin brand block')
-    : replaceOnce(admin, /^  <\/style>/m, adminBrand + '\n  </style>', 'admin styles');
-  if (!admin.includes('<h1 class="admin-brand">')) {
-    admin = replaceOnce(admin, /<h1>StarBridge 管理台<\/h1>/, '<h1 class="admin-brand">StarBridge 管理台</h1>', 'admin heading');
-  }
-  outputs.set('admin-ui/index.html', admin);
 
   const stale = [];
   for (const [name, content] of outputs) {

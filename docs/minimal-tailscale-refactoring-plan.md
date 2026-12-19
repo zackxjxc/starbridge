@@ -333,11 +333,11 @@ Headscale 要求 `user.name` 与节点 MagicDNS 标签符合 **RFC 1123 DNS Labe
 - [x] 编写 SOCKS5 握手协议、UTF-8 截断、名称到 `peer_id` 映射及 MCP JSON-RPC 协议单测。
 
 ### Phase 5：桌面端三大 Bug 修复与两页式极简 UI 重写
-- [ ] 重写 `client/src/lib.rs`、`client/src/account.rs`、`client/src/main.rs` 与 `client/src/desktop.rs`：
+- [x] 重写 `client/src/lib.rs`、`client/src/account.rs`、`client/src/main.rs` 与 `client/src/desktop.rs`：
   - 修复 macOS 托盘隐藏/恢复时的 `ActivationPolicy::Accessory` ↔ `Regular` 切换；
   - 修复多屏 DPI `LogicalSize(480, 600)`、`resizable(true)` 与 `ScaleFactorChanged` / `restore_main` 尺寸校正；
   - 集成 `tauri-plugin-autostart`（`--minimized` 静默驻留托盘）、跨平台「打开 SSH」终端拉起、本机 `127.0.0.1:22` 探测与「复制 MCP 配置」。
-- [ ] 重写 `client-ui/index.html`、`client-ui/style.css`、`client-ui/app.js`、`client-ui/i18n.js`：落地清爽的两页式界面（3 框登录/注册页 + 已登录设备列表页，支持行内改名、选填隐形备注、`仅限直连` 开关、离线设备移除及中英双语切换），并更新 `tools/test_client_ui.cjs` / `tools/test_client_i18n.cjs`。
+- [x] 重写 `client-ui/index.html`、`client-ui/style.css`、`client-ui/app.js`、`client-ui/i18n.js`：落地清爽的两页式界面（3 框登录/注册页 + 已登录设备列表页，支持行内改名、选填隐形备注、`仅限直连` 开关、离线设备移除及中英双语切换），并更新 `tools/test_client_ui.cjs` / `tools/test_client_i18n.cjs`。
 
 ### Phase 6：打包流水线精简与全链路验收
 - [ ] 更新 `tools/package_windows.py`、`tools/package_macos.py`、`tools/package_server.py`、`tools/release_metadata.py` 及 `tools/test_package_*.py`：

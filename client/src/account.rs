@@ -1,5 +1,11 @@
-//! Account authentication and device profile synchronization helpers.
+//! Account forms, server URL normalization, and cross-platform SSH terminal launcher helpers.
 use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct ProbeForm {
+    pub server_url: String,
+}
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct LoginForm {
@@ -17,13 +23,197 @@ pub struct RegisterForm {
     pub confirm_password: String,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct UpdateProfileForm {
+    pub peer_name: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub direct_only: bool,
+    #[serde(default)]
+    pub ssh_user: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct DeleteDeviceForm {
+    pub peer_name: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct OpenSshForm {
+    pub peer_name: String,
+    #[serde(default)]
+    pub ssh_user: Option<String>,
+}
+
 pub fn normalize_server_url(raw: &str) -> anyhow::Result<String> {
     let trimmed = raw.trim().trim_end_matches('/');
+    anyhow::ensure!(
+        !trimmed.is_empty(),
+        "请输入服务器 URL（例如 https://your-server.example.com）"
+    );
     anyhow::ensure!(
         trimmed.starts_with("https://") || trimmed.starts_with("http://"),
         "服务器 URL 必须以 https:// 或 http:// 开头"
     );
+    anyhow::ensure!(
+        !trimmed.chars().any(char::is_whitespace),
+        "服务器 URL 不能包含空白字符"
+    );
     Ok(trimmed.to_string())
+}
+
+pub fn validate_ssh_user_token(ssh_user: &str) -> anyhow::Result<String> {
+    let trimmed = ssh_user.trim();
+    anyhow::ensure!(!trimmed.is_empty(), "SSH 用户名不能为空");
+    anyhow::ensure!(
+        trimmed.chars().count() <= 64
+            && !trimmed
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\'' | '"' | '`' | '$' | ';' | '&' | '|' | ' ')),
+        "SSH 用户名包含不安全的特殊字符"
+    );
+    Ok(trimmed.to_string())
+}
+
+pub fn build_powershell_ssh_command(
+    ssh_exe: &Path,
+    mcp_exe: &Path,
+    custom_data_dir: Option<&Path>,
+    ssh_user: &str,
+    peer_name: &str,
+) -> String {
+    let ps_escape = |s: &str| s.replace('\'', "''");
+    let ssh_str = ps_escape(&ssh_exe.to_string_lossy());
+    let proxy_opt = crate::mcp::build_proxy_command_option(mcp_exe, custom_data_dir);
+    let proxy_escaped = ps_escape(&proxy_opt);
+    let destination = ps_escape(&format!("{ssh_user}@{peer_name}"));
+    format!("& '{ssh_str}' -o '{proxy_escaped}' '{destination}'")
+}
+
+pub fn build_macos_applescript_command(
+    ssh_exe: &Path,
+    mcp_exe: &Path,
+    custom_data_dir: Option<&Path>,
+    ssh_user: &str,
+    peer_name: &str,
+) -> String {
+    let sh_single = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let proxy_opt = crate::mcp::build_proxy_command_option(mcp_exe, custom_data_dir);
+    let shell_line = format!(
+        "{} -o {} {}",
+        sh_single(&ssh_exe.to_string_lossy()),
+        sh_single(&proxy_opt),
+        sh_single(&format!("{ssh_user}@{peer_name}"))
+    );
+    shell_line
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+}
+
+/// Launch the native OS terminal running `ssh` routed through `starbridge-mcp proxy %h %p`.
+pub fn launch_system_ssh_terminal(
+    ssh_exe: &Path,
+    mcp_exe: &Path,
+    custom_data_dir: Option<&Path>,
+    display_name: &str,
+    ssh_user: &str,
+    peer_name: &str,
+) -> anyhow::Result<()> {
+    let clean_user = validate_ssh_user_token(ssh_user)?;
+    let clean_peer = crate::identity::sanitize_peer_name(peer_name)
+        .ok_or_else(|| anyhow::anyhow!("无效的目标节点标识: {peer_name}"))?;
+    let safe_title: String = display_name
+        .chars()
+        .filter(|c| !c.is_control() && *c != '"')
+        .take(48)
+        .collect();
+    let title = format!("SSH - {}", if safe_title.is_empty() { &clean_peer } else { &safe_title });
+
+    #[cfg(windows)]
+    {
+        let ps_cmd = build_powershell_ssh_command(
+            ssh_exe,
+            mcp_exe,
+            custom_data_dir,
+            &clean_user,
+            &clean_peer,
+        );
+
+        // Prefer Windows Terminal (`wt.exe`) when installed; fall back to `powershell.exe` or `cmd.exe`.
+        let wt_spawned = std::process::Command::new("wt.exe")
+            .args([
+                "--title",
+                &title,
+                "powershell.exe",
+                "-NoLogo",
+                "-NoExit",
+                "-Command",
+                &ps_cmd,
+            ])
+            .spawn();
+        if wt_spawned.is_ok() {
+            return Ok(());
+        }
+
+        let ps_spawned = std::process::Command::new("powershell.exe")
+            .args(["-NoLogo", "-NoExit", "-Command", &ps_cmd])
+            .spawn();
+        if ps_spawned.is_ok() {
+            return Ok(());
+        }
+
+        let proxy_opt = crate::mcp::build_proxy_command_option(mcp_exe, custom_data_dir);
+        std::process::Command::new("cmd.exe")
+            .arg("/k")
+            .arg(ssh_exe)
+            .arg("-o")
+            .arg(proxy_opt)
+            .arg(format!("{clean_user}@{clean_peer}"))
+            .spawn()
+            .map_err(|err| anyhow::anyhow!("无法唤起系统终端: {err}"))?;
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = title;
+        let escaped_script = build_macos_applescript_command(
+            ssh_exe,
+            mcp_exe,
+            custom_data_dir,
+            &clean_user,
+            &clean_peer,
+        );
+        std::process::Command::new("/usr/bin/osascript")
+            .arg("-e")
+            .arg(format!("tell application \"Terminal\" to do script \"{escaped_script}\""))
+            .arg("-e")
+            .arg("tell application \"Terminal\" to activate")
+            .spawn()
+            .map_err(|err| anyhow::anyhow!("无法唤起 macOS Terminal.app: {err}"))?;
+        return Ok(());
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = title;
+        let proxy_opt = crate::mcp::build_proxy_command_option(mcp_exe, custom_data_dir);
+        for term in ["x-terminal-emulator", "gnome-terminal", "konsole", "xterm"] {
+            let res = std::process::Command::new(term)
+                .arg("-e")
+                .arg(ssh_exe)
+                .arg("-o")
+                .arg(&proxy_opt)
+                .arg(format!("{clean_user}@{clean_peer}"))
+                .spawn();
+            if res.is_ok() {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("未找到可用的桌面终端程序")
+    }
 }
 
 #[cfg(test)]
@@ -36,6 +226,29 @@ mod tests {
             normalize_server_url("  https://your-server.example.com/  ").unwrap(),
             "https://your-server.example.com"
         );
+        assert!(normalize_server_url("").is_err());
         assert!(normalize_server_url("your-server.example.com").is_err());
+    }
+
+    #[test]
+    fn terminal_ssh_commands_quote_paths_with_spaces_safely() {
+        let ssh = Path::new(r"C:\Windows\System32\OpenSSH\ssh.exe");
+        let mcp = Path::new(r"C:\Program Files\StarBridge\bin\starbridge-mcp.exe");
+        let ps = build_powershell_ssh_command(ssh, mcp, None, "zack", "win-9c4e12");
+        assert!(ps.contains(r#"ProxyCommand="C:\Program Files\StarBridge\bin\starbridge-mcp.exe" proxy %h %p"#));
+        assert!(ps.ends_with("'zack@win-9c4e12'"));
+
+        let mac = build_macos_applescript_command(
+            Path::new("/usr/bin/ssh"),
+            Path::new("/Applications/StarBridge.app/Contents/MacOS/starbridge-mcp"),
+            None,
+            "zack",
+            "mac-3a7f08",
+        );
+        assert!(mac.contains("starbridge-mcp"));
+        assert!(mac.contains("zack@mac-3a7f08"));
+
+        assert!(validate_ssh_user_token("zack_01").is_ok());
+        assert!(validate_ssh_user_token("bad;rm").is_err());
     }
 }

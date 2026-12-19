@@ -1,8 +1,31 @@
-use axum::{Json, Router, routing::get};
+use account::{
+    DeleteDeviceForm, LoginForm, OpenSshForm, ProbeForm, RegisterForm, UpdateProfileForm,
+    launch_system_ssh_terminal, normalize_server_url,
+};
+use axum::{
+    Json, Router,
+    extract::State,
+    http::{StatusCode, header},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post},
+};
 use serde::{Deserialize, Serialize};
-use starbridge_protocol::HealthResponse;
-use std::{path::PathBuf, sync::Arc};
-use tokio::sync::RwLock;
+use starbridge_protocol::{
+    AuthLogoutRequest, AuthRequest, AuthResponse, DeviceProfile, DeviceProfileUpdateRequest,
+    DeviceProfilesResponse, ErrorResponse, HealthResponse, TailscaleBootstrapRequest,
+    TailscaleBootstrapResponse,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::{Mutex, Notify, RwLock};
 
 pub mod account;
 pub mod data_directory;
@@ -14,6 +37,11 @@ pub mod process;
 pub mod secure_store;
 pub mod tailscale;
 
+const CLIENT_HTML: &str = include_str!("../../client-ui/index.html");
+const CLIENT_JS: &str = include_str!("../../client-ui/app.js");
+const CLIENT_I18N: &str = include_str!("../../client-ui/i18n.js");
+const CLIENT_CSS: &str = include_str!("../../client-ui/style.css");
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ClientConfig {
@@ -21,16 +49,140 @@ pub struct ClientConfig {
     pub last_username: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct SelfDeviceView {
+    pub peer_name: String,
+    pub display_name: String,
+    pub note: String,
+    pub direct_only: bool,
+    pub ssh_user: String,
+    pub os: String,
+    pub online: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct PeerDeviceView {
+    pub peer_name: String,
+    pub display_name: String,
+    pub note: String,
+    pub os: String,
+    pub online: bool,
+    pub connection_mode: String,
+    pub direct_only: bool,
+    pub ssh_user: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ClientSnapshot {
+    pub version: String,
+    pub logged_in: bool,
+    pub server_url: String,
+    pub allow_registration: Option<bool>,
+    pub username: Option<String>,
+    pub last_username: String,
+    pub network_state: String,
+    pub last_error: Option<String>,
+    pub local_ssh_listening: bool,
+    pub self_device: SelfDeviceView,
+    pub peers: Vec<PeerDeviceView>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct McpConfigPayload {
+    pub mcp_binary: String,
+    pub json: String,
+}
+
+struct AppInner {
+    config: ClientConfig,
+    identity: identity::LocalIdentity,
+    session: Option<secure_store::SavedSession>,
+    allow_registration: Option<bool>,
+    profiles: HashMap<String, DeviceProfile>,
+    live_status: Option<tailscale::ParsedTailscaleStatus>,
+    network_state: String,
+    last_error: Option<String>,
+    local_ssh_listening: bool,
+    bootstrapped_peers: HashSet<String>,
+}
+
 #[derive(Clone)]
 pub struct ClientApp {
     pub root: PathBuf,
-    pub config: Arc<RwLock<ClientConfig>>,
-    pub identity: Arc<RwLock<identity::LocalIdentity>>,
-    _job: Arc<process::ProcessJob>,
+    explicit_data_dir: Option<PathBuf>,
+    http: reqwest::Client,
+    inner: Arc<RwLock<AppInner>>,
+    supervisor: Arc<Mutex<tailscale::TailscaleSupervisor>>,
+    wakeup: Arc<Notify>,
+    shutting_down: Arc<AtomicBool>,
+    tasks_started: Arc<AtomicBool>,
+}
+
+#[derive(Debug)]
+pub struct ClientError {
+    pub status: StatusCode,
+    pub message: String,
+}
+
+impl ClientError {
+    pub fn bad_request(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: msg.into(),
+        }
+    }
+    pub fn unauthorized(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::UNAUTHORIZED,
+            message: msg.into(),
+        }
+    }
+    pub fn conflict(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            message: msg.into(),
+        }
+    }
+    pub fn network(err: impl std::fmt::Display) -> Self {
+        Self {
+            status: StatusCode::BAD_GATEWAY,
+            message: format!("无法连接服务器: {err}"),
+        }
+    }
+    pub fn internal(err: impl std::fmt::Display) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: err.to_string(),
+        }
+    }
+}
+
+impl IntoResponse for ClientError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(ErrorResponse {
+                error: self.message,
+            }),
+        )
+            .into_response()
+    }
+}
+
+pub fn probe_local_ssh_port() -> bool {
+    let addr: SocketAddr = "127.0.0.1:22".parse().expect("valid loopback addr");
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
 }
 
 impl ClientApp {
     pub async fn load(root: PathBuf) -> anyhow::Result<Self> {
+        Self::load_with_explicit_dir(root, None).await
+    }
+
+    pub async fn load_with_explicit_dir(
+        root: PathBuf,
+        explicit_data_dir: Option<PathBuf>,
+    ) -> anyhow::Result<Self> {
         let config_path = root.join("config.json");
         let mut config: ClientConfig = match tokio::fs::read(&config_path).await {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
@@ -41,22 +193,852 @@ impl ClientApp {
                 config.server_url = env_url.trim().trim_end_matches('/').to_string();
             }
         }
+
         let local_id = identity::load_or_init_identity(&root).await?;
-        let job = process::ProcessJob::new()?;
+        let session = secure_store::load_session(&root).await.unwrap_or(None);
+        if let Some(saved) = &session {
+            if config.server_url.is_empty() {
+                config.server_url = saved.server_url.clone();
+            }
+            if config.last_username.is_empty() {
+                config.last_username = saved.username.clone();
+            }
+        }
+        let profiles = tailscale::read_cached_profiles(&root).await.unwrap_or_default();
+        let network_state = if session.is_some() {
+            "connecting".to_string()
+        } else {
+            "offline".to_string()
+        };
+
+        let job = Arc::new(process::ProcessJob::new()?);
+        let supervisor = tailscale::TailscaleSupervisor::new(root.clone(), job);
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(12))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
         Ok(Self {
             root,
-            config: Arc::new(RwLock::new(config)),
-            identity: Arc::new(RwLock::new(local_id)),
-            _job: Arc::new(job),
+            explicit_data_dir,
+            http,
+            inner: Arc::new(RwLock::new(AppInner {
+                config,
+                identity: local_id,
+                session,
+                allow_registration: None,
+                profiles,
+                live_status: None,
+                network_state,
+                last_error: None,
+                local_ssh_listening: true,
+                bootstrapped_peers: HashSet::new(),
+            })),
+            supervisor: Arc::new(Mutex::new(supervisor)),
+            wakeup: Arc::new(Notify::new()),
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            tasks_started: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    pub fn start_background_tasks(&self) {
+        if self.tasks_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+
+        let ssh_probe_app = self.clone();
+        tokio::spawn(async move {
+            loop {
+                if ssh_probe_app.shutting_down.load(Ordering::Acquire) {
+                    break;
+                }
+                let listening = tokio::task::spawn_blocking(probe_local_ssh_port)
+                    .await
+                    .unwrap_or(false);
+                ssh_probe_app.inner.write().await.local_ssh_listening = listening;
+                tokio::time::sleep(Duration::from_secs(15)).await;
+            }
+        });
+
+        let watchdog_app = self.clone();
+        tokio::spawn(async move {
+            let mut tick_count = 0u64;
+            loop {
+                if watchdog_app.shutting_down.load(Ordering::Acquire) {
+                    break;
+                }
+                watchdog_app.watchdog_step(tick_count).await;
+                tick_count = tick_count.wrapping_add(1);
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(4)) => {}
+                    _ = watchdog_app.wakeup.notified() => {}
+                }
+            }
+        });
+    }
+
+    async fn watchdog_step(&self, tick_count: u64) {
+        let (session, peer_name, already_bootstrapped) = {
+            let guard = self.inner.read().await;
+            (
+                guard.session.clone(),
+                guard.identity.peer_name.clone(),
+                guard.bootstrapped_peers.contains(&guard.identity.peer_name),
+            )
+        };
+
+        let Some(session) = session else {
+            self.supervisor.lock().await.stop().await;
+            return;
+        };
+
+        // Ensure initial DeviceProfile registration & periodic profile refresh from server.
+        if !already_bootstrapped {
+            let _ = self.call_bootstrap(&session, &peer_name, false).await;
+        } else if tick_count % 4 == 0 {
+            let _ = self.refresh_profiles_from_server(&session).await;
+        }
+
+        let runtime = {
+            let mut sup = self.supervisor.lock().await;
+            sup.ensure_running(&peer_name).await
+        };
+        let runtime = match runtime {
+            Ok(rt) => rt,
+            Err(err) => {
+                let mut guard = self.inner.write().await;
+                if guard.session.is_some() {
+                    guard.network_state = "reconnecting".into();
+                    guard.last_error = Some(err.to_string());
+                }
+                return;
+            }
+        };
+
+        let tailscale_bin = PathBuf::from(&runtime.tailscale_bin);
+        let mut status =
+            match tailscale::query_tailscale_status(&tailscale_bin, &runtime.socket_path).await {
+                Ok(s) => s,
+                Err(err) => {
+                    let mut guard = self.inner.write().await;
+                    if guard.session.is_some() {
+                        guard.network_state = "reconnecting".into();
+                        guard.last_error = Some(err.to_string());
+                    }
+                    return;
+                }
+            };
+
+        // Sync Headscale-assigned DNS label (e.g. `macbook-pro-1`) if updated.
+        let mut active_peer_name = peer_name;
+        if let Some(self_node) = &status.self_node {
+            if !self_node.peer_name.is_empty() && self_node.peer_name != active_peer_name {
+                active_peer_name = self_node.peer_name.clone();
+                let new_id = identity::LocalIdentity {
+                    peer_name: active_peer_name.clone(),
+                };
+                let _ = identity::save_identity(&self.root, &new_id).await;
+                self.inner.write().await.identity = new_id;
+                let _ = self.supervisor.lock().await.ensure_running(&active_peer_name).await;
+                let _ = self.call_bootstrap(&session, &active_peer_name, false).await;
+            }
+        }
+
+        // Only request a one-time Pre-Auth Key on first login or when BackendState == NeedsLogin / NoState.
+        if matches!(status.backend_state.as_str(), "NeedsLogin" | "NoState" | "Stopped") {
+            {
+                let mut guard = self.inner.write().await;
+                if guard.session.is_some() {
+                    guard.network_state = "connecting".into();
+                }
+            }
+            match self.call_bootstrap(&session, &active_peer_name, true).await {
+                Ok(boot) => {
+                    if let Some(pre_auth_key) = boot.pre_auth_key {
+                        if !boot.control_url.trim().is_empty() {
+                            if let Err(err) = tailscale::run_tailscale_up(
+                                &tailscale_bin,
+                                &runtime.socket_path,
+                                &boot.control_url,
+                                &pre_auth_key,
+                                &active_peer_name,
+                            )
+                            .await
+                            {
+                                let mut guard = self.inner.write().await;
+                                guard.network_state = "reconnecting".into();
+                                guard.last_error = Some(err.to_string());
+                                return;
+                            }
+                            if let Ok(refreshed) = tailscale::query_tailscale_status(
+                                &tailscale_bin,
+                                &runtime.socket_path,
+                            )
+                            .await
+                            {
+                                status = refreshed;
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    if err.status != StatusCode::UNAUTHORIZED {
+                        let mut guard = self.inner.write().await;
+                        guard.network_state = "reconnecting".into();
+                        guard.last_error = Some(err.message);
+                    }
+                    return;
+                }
+            }
+        }
+
+        let mut guard = self.inner.write().await;
+        if guard.session.is_none() {
+            return;
+        }
+        if status.backend_state == "Running" {
+            guard.network_state = "connected".into();
+            guard.last_error = None;
+        } else {
+            guard.network_state = "connecting".into();
+        }
+        guard.live_status = Some(status);
+    }
+
+    async fn save_config(&self, config: &ClientConfig) -> anyhow::Result<()> {
+        let bytes = serde_json::to_vec_pretty(config)?;
+        secure_store::write_private(&self.root.join("config.json"), &bytes).await
+    }
+
+    async fn parse_api_response<T: serde::de::DeserializeOwned>(
+        resp: reqwest::Response,
+    ) -> Result<T, ClientError> {
+        let status = resp.status();
+        if !status.is_success() {
+            let msg = resp
+                .json::<ErrorResponse>()
+                .await
+                .map(|e| e.error)
+                .unwrap_or_else(|_| format!("服务器返回错误状态 {status}"));
+            return Err(ClientError {
+                status,
+                message: msg,
+            });
+        }
+        resp.json::<T>().await.map_err(ClientError::network)
+    }
+
+    async fn call_bootstrap(
+        &self,
+        session: &secure_store::SavedSession,
+        peer_name: &str,
+        request_pre_auth_key: bool,
+    ) -> Result<TailscaleBootstrapResponse, ClientError> {
+        let req = TailscaleBootstrapRequest {
+            peer_name: peer_name.to_string(),
+            raw_hostname: identity::raw_hostname(),
+            ssh_user: identity::current_ssh_user(),
+            request_pre_auth_key,
+        };
+        let resp = self
+            .http
+            .post(format!("{}/api/v1/tailscale/bootstrap", session.server_url))
+            .bearer_auth(&session.access_token)
+            .json(&req)
+            .send()
+            .await
+            .map_err(ClientError::network)?;
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            self.force_clear_invalid_session("登录凭证已过期，请重新登录").await;
+            return Err(ClientError::unauthorized("登录凭证已过期，请重新登录"));
+        }
+        let boot: TailscaleBootstrapResponse = Self::parse_api_response(resp).await?;
+        let _ = tailscale::write_cached_profiles(&self.root, &boot.profiles).await;
+        {
+            let mut guard = self.inner.write().await;
+            guard.profiles = boot.profiles.clone();
+            guard.bootstrapped_peers.insert(peer_name.to_string());
+        }
+        Ok(boot)
+    }
+
+    async fn refresh_profiles_from_server(
+        &self,
+        session: &secure_store::SavedSession,
+    ) -> Result<(), ClientError> {
+        let resp = self
+            .http
+            .get(format!("{}/api/v1/devices/profiles", session.server_url))
+            .bearer_auth(&session.access_token)
+            .send()
+            .await
+            .map_err(ClientError::network)?;
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            self.force_clear_invalid_session("登录凭证已过期，请重新登录").await;
+            return Err(ClientError::unauthorized("登录凭证已过期，请重新登录"));
+        }
+        let data: DeviceProfilesResponse = Self::parse_api_response(resp).await?;
+        let _ = tailscale::write_cached_profiles(&self.root, &data.profiles).await;
+        self.inner.write().await.profiles = data.profiles;
+        Ok(())
+    }
+
+    async fn force_clear_invalid_session(&self, message: &str) {
+        self.supervisor.lock().await.logout_and_cleanup().await;
+        let mut guard = self.inner.write().await;
+        guard.session = None;
+        guard.profiles.clear();
+        guard.live_status = None;
+        guard.bootstrapped_peers.clear();
+        guard.network_state = "offline".into();
+        guard.last_error = Some(message.to_string());
+    }
+
+    pub async fn snapshot(&self) -> ClientSnapshot {
+        let guard = self.inner.read().await;
+        let self_peer = guard
+            .live_status
+            .as_ref()
+            .and_then(|s| s.self_node.as_ref())
+            .map(|n| n.peer_name.clone())
+            .unwrap_or_else(|| guard.identity.peer_name.clone());
+        let self_prof = guard.profiles.get(&self_peer);
+        let default_ssh_user = identity::current_ssh_user();
+
+        let self_device = SelfDeviceView {
+            peer_name: self_peer.clone(),
+            display_name: self_prof
+                .map(|p| p.display_name.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(identity::raw_hostname),
+            note: self_prof.map(|p| p.note.clone()).unwrap_or_default(),
+            direct_only: self_prof.is_some_and(|p| p.direct_only),
+            ssh_user: self_prof
+                .map(|p| p.ssh_user.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| default_ssh_user.clone()),
+            os: guard
+                .live_status
+                .as_ref()
+                .and_then(|s| s.self_node.as_ref())
+                .map(|n| n.os.clone())
+                .unwrap_or_else(|| tailscale::normalize_os_label(std::env::consts::OS)),
+            online: guard.network_state == "connected",
+        };
+
+        let mut seen = HashSet::new();
+        let mut peers = Vec::new();
+        if let Some(live) = &guard.live_status {
+            for node in &live.peers {
+                seen.insert(node.peer_name.clone());
+                let prof = guard.profiles.get(&node.peer_name);
+                peers.push(PeerDeviceView {
+                    peer_name: node.peer_name.clone(),
+                    display_name: prof
+                        .map(|p| p.display_name.clone())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| node.peer_name.clone()),
+                    note: prof.map(|p| p.note.clone()).unwrap_or_default(),
+                    os: node.os.clone(),
+                    online: node.online,
+                    connection_mode: node.connection_mode().to_string(),
+                    direct_only: prof.is_some_and(|p| p.direct_only),
+                    ssh_user: prof
+                        .map(|p| p.ssh_user.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| default_ssh_user.clone()),
+                });
+            }
+        }
+
+        for (peer_name, prof) in &guard.profiles {
+            if peer_name == &self_peer || seen.contains(peer_name) {
+                continue;
+            }
+            peers.push(PeerDeviceView {
+                peer_name: peer_name.clone(),
+                display_name: if prof.display_name.is_empty() {
+                    peer_name.clone()
+                } else {
+                    prof.display_name.clone()
+                },
+                note: prof.note.clone(),
+                os: "unknown".into(),
+                online: false,
+                connection_mode: "offline".into(),
+                direct_only: prof.direct_only,
+                ssh_user: if prof.ssh_user.trim().is_empty() {
+                    default_ssh_user.clone()
+                } else {
+                    prof.ssh_user.trim().to_string()
+                },
+            });
+        }
+        peers.sort_by(|a, b| {
+            b.online
+                .cmp(&a.online)
+                .then_with(|| a.display_name.cmp(&b.display_name))
+        });
+
+        ClientSnapshot {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            logged_in: guard.session.is_some(),
+            server_url: guard
+                .session
+                .as_ref()
+                .map(|s| s.server_url.clone())
+                .unwrap_or_else(|| guard.config.server_url.clone()),
+            allow_registration: guard.allow_registration,
+            username: guard.session.as_ref().map(|s| s.username.clone()),
+            last_username: guard.config.last_username.clone(),
+            network_state: guard.network_state.clone(),
+            last_error: guard.last_error.clone(),
+            local_ssh_listening: guard.local_ssh_listening,
+            self_device,
+            peers,
+        }
+    }
+
+    pub async fn probe_server(&self, form: ProbeForm) -> Result<HealthResponse, ClientError> {
+        let url = normalize_server_url(&form.server_url)
+            .map_err(|err| ClientError::bad_request(err.to_string()))?;
+        let resp = self
+            .http
+            .get(format!("{url}/api/health"))
+            .send()
+            .await
+            .map_err(ClientError::network)?;
+        let health: HealthResponse = Self::parse_api_response(resp).await?;
+        let mut guard = self.inner.write().await;
+        guard.allow_registration = Some(health.allow_registration);
+        if guard.session.is_none() {
+            guard.config.server_url = url;
+            let cfg = guard.config.clone();
+            drop(guard);
+            let _ = self.save_config(&cfg).await;
+        }
+        Ok(health)
+    }
+
+    pub async fn login(&self, form: LoginForm) -> Result<ClientSnapshot, ClientError> {
+        self.authenticate(form.server_url, form.username, form.password, false)
+            .await
+    }
+
+    pub async fn register(&self, form: RegisterForm) -> Result<ClientSnapshot, ClientError> {
+        if !form.confirm_password.is_empty() && form.password != form.confirm_password {
+            return Err(ClientError::bad_request("两次输入的密码不一致"));
+        }
+        self.authenticate(form.server_url, form.username, form.password, true)
+            .await
+    }
+
+    async fn authenticate(
+        &self,
+        raw_url: String,
+        raw_username: String,
+        password: String,
+        registering: bool,
+    ) -> Result<ClientSnapshot, ClientError> {
+        let server_url = normalize_server_url(&raw_url)
+            .map_err(|err| ClientError::bad_request(err.to_string()))?;
+        let username = raw_username.trim().to_string();
+        if username.chars().count() < 2 || password.chars().count() < 6 {
+            return Err(ClientError::bad_request("请输入用户名（2~32 字符）和至少 6 位密码"));
+        }
+
+        let endpoint = if registering { "register" } else { "login" };
+        let resp = self
+            .http
+            .post(format!("{server_url}/api/v1/auth/{endpoint}"))
+            .json(&AuthRequest {
+                username: username.clone(),
+                password,
+            })
+            .send()
+            .await
+            .map_err(ClientError::network)?;
+        let auth: AuthResponse = Self::parse_api_response(resp).await?;
+
+        let saved = secure_store::SavedSession {
+            server_url: server_url.clone(),
+            username: auth.username.clone(),
+            access_token: auth.access_token,
+            expires_at: auth.expires_at,
+        };
+        secure_store::save_session(&self.root, &saved)
+            .await
+            .map_err(ClientError::internal)?;
+
+        let peer_name = {
+            let mut guard = self.inner.write().await;
+            guard.config.server_url = server_url;
+            guard.config.last_username = auth.username;
+            guard.session = Some(saved.clone());
+            guard.network_state = "connecting".into();
+            guard.last_error = None;
+            guard.bootstrapped_peers.clear();
+            let cfg = guard.config.clone();
+            let peer = guard.identity.peer_name.clone();
+            drop(guard);
+            let _ = self.save_config(&cfg).await;
+            peer
+        };
+
+        let _ = self.call_bootstrap(&saved, &peer_name, false).await;
+        self.wakeup.notify_one();
+        Ok(self.snapshot().await)
+    }
+
+    pub async fn logout(&self) -> Result<ClientSnapshot, ClientError> {
+        let session = self.inner.read().await.session.clone();
+        if let Some(saved) = session {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                self.http
+                    .post(format!("{}/api/v1/auth/logout", saved.server_url))
+                    .bearer_auth(&saved.access_token)
+                    .json(&AuthLogoutRequest {})
+                    .send(),
+            )
+            .await;
+        }
+        self.supervisor.lock().await.logout_and_cleanup().await;
+        {
+            let mut guard = self.inner.write().await;
+            guard.session = None;
+            guard.profiles.clear();
+            guard.live_status = None;
+            guard.bootstrapped_peers.clear();
+            guard.network_state = "offline".into();
+            guard.last_error = None;
+        }
+        Ok(self.snapshot().await)
+    }
+
+    pub async fn update_profile(&self, form: UpdateProfileForm) -> Result<ClientSnapshot, ClientError> {
+        let session = self
+            .inner
+            .read()
+            .await
+            .session
+            .clone()
+            .ok_or_else(|| ClientError::unauthorized("请先登录账号"))?;
+        let peer_name = form.peer_name.trim();
+        if peer_name.is_empty() {
+            return Err(ClientError::bad_request("缺少设备节点标识"));
+        }
+        let resp = self
+            .http
+            .put(format!("{}/api/v1/devices/profiles/{peer_name}", session.server_url))
+            .bearer_auth(&session.access_token)
+            .json(&DeviceProfileUpdateRequest {
+                display_name: form.display_name,
+                note: form.note,
+                direct_only: form.direct_only,
+                ssh_user: form.ssh_user,
+            })
+            .send()
+            .await
+            .map_err(ClientError::network)?;
+        let updated: DeviceProfilesResponse = Self::parse_api_response(resp).await?;
+        let _ = tailscale::write_cached_profiles(&self.root, &updated.profiles).await;
+        self.inner.write().await.profiles = updated.profiles;
+        Ok(self.snapshot().await)
+    }
+
+    pub async fn delete_offline_device(
+        &self,
+        form: DeleteDeviceForm,
+    ) -> Result<ClientSnapshot, ClientError> {
+        let peer_name = form.peer_name.trim().to_string();
+        let session = {
+            let guard = self.inner.read().await;
+            let session = guard
+                .session
+                .clone()
+                .ok_or_else(|| ClientError::unauthorized("请先登录账号"))?;
+            let is_self = peer_name == guard.identity.peer_name;
+            if is_self {
+                return Err(ClientError::bad_request("不能在此移除本机设备"));
+            }
+            let is_online = guard
+                .live_status
+                .as_ref()
+                .is_some_and(|s| s.peers.iter().any(|p| p.peer_name == peer_name && p.online));
+            if is_online {
+                return Err(ClientError::conflict("该设备当前在线，仅允许移除离线设备"));
+            }
+            session
+        };
+
+        let resp = self
+            .http
+            .delete(format!("{}/api/v1/devices/{peer_name}", session.server_url))
+            .bearer_auth(&session.access_token)
+            .send()
+            .await
+            .map_err(ClientError::network)?;
+        let updated: DeviceProfilesResponse = Self::parse_api_response(resp).await?;
+        let _ = tailscale::write_cached_profiles(&self.root, &updated.profiles).await;
+        self.inner.write().await.profiles = updated.profiles;
+        Ok(self.snapshot().await)
+    }
+
+    pub async fn open_ssh(&self, form: OpenSshForm) -> Result<(), ClientError> {
+        let (display_name, ssh_user) = {
+            let guard = self.inner.read().await;
+            if guard.session.is_none() {
+                return Err(ClientError::unauthorized("请先登录账号"));
+            }
+            let prof = guard.profiles.get(form.peer_name.trim());
+            let display_name = prof
+                .map(|p| p.display_name.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| form.peer_name.trim().to_string());
+            let ssh_user = form
+                .ssh_user
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    prof.map(|p| p.ssh_user.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(identity::current_ssh_user);
+            (display_name, ssh_user)
+        };
+
+        let ssh_exe = mcp::locate_system_ssh();
+        let mcp_exe = mcp::locate_mcp_binary().map_err(ClientError::internal)?;
+        launch_system_ssh_terminal(
+            &ssh_exe,
+            &mcp_exe,
+            self.explicit_data_dir.as_deref(),
+            &display_name,
+            &ssh_user,
+            form.peer_name.trim(),
+        )
+        .map_err(|err| ClientError::bad_request(err.to_string()))
+    }
+
+    pub fn mcp_config(&self) -> Result<McpConfigPayload, ClientError> {
+        let mcp_exe = mcp::locate_mcp_binary().unwrap_or_else(|_| {
+            let name = if cfg!(windows) {
+                "starbridge-mcp.exe"
+            } else {
+                "starbridge-mcp"
+            };
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("bin").join(name)))
+                .unwrap_or_else(|| PathBuf::from(name))
+        });
+        let args: Vec<String> = match &self.explicit_data_dir {
+            Some(dir) => vec!["--data-dir".into(), dir.to_string_lossy().into_owned()],
+            None => Vec::new(),
+        };
+        let mcp_str = mcp_exe.to_string_lossy().into_owned();
+        let snippet = serde_json::json!({
+            "mcpServers": {
+                "starbridge": {
+                    "command": mcp_str,
+                    "args": args
+                }
+            }
+        });
+        let json = serde_json::to_string_pretty(&snippet).map_err(ClientError::internal)?;
+        Ok(McpConfigPayload {
+            mcp_binary: mcp_str,
+            json,
         })
     }
 
     pub fn router(&self) -> Router {
-        Router::new().route(
-            "/api/health",
-            get(|| async { Json(HealthResponse::ok(env!("CARGO_PKG_VERSION"), false)) }),
-        )
+        Router::new()
+            .route("/", get(|| async { Html(CLIENT_HTML) }))
+            .route("/index.html", get(|| async { Html(CLIENT_HTML) }))
+            .route(
+                "/style.css",
+                get(|| async { ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], CLIENT_CSS) }),
+            )
+            .route(
+                "/i18n.js",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                        CLIENT_I18N,
+                    )
+                }),
+            )
+            .route(
+                "/app.js",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                        CLIENT_JS,
+                    )
+                }),
+            )
+            .route(
+                "/api/health",
+                get(|| async { Json(HealthResponse::ok(env!("CARGO_PKG_VERSION"), false)) }),
+            )
+            .route(
+                "/api/state",
+                get(|State(app): State<ClientApp>| async move { Json(app.snapshot().await) }),
+            )
+            .route(
+                "/api/probe",
+                post(
+                    |State(app): State<ClientApp>, Json(form): Json<ProbeForm>| async move {
+                        app.probe_server(form).await.map(Json)
+                    },
+                ),
+            )
+            .route(
+                "/api/login",
+                post(
+                    |State(app): State<ClientApp>, Json(form): Json<LoginForm>| async move {
+                        app.login(form).await.map(Json)
+                    },
+                ),
+            )
+            .route(
+                "/api/register",
+                post(
+                    |State(app): State<ClientApp>, Json(form): Json<RegisterForm>| async move {
+                        app.register(form).await.map(Json)
+                    },
+                ),
+            )
+            .route(
+                "/api/logout",
+                post(|State(app): State<ClientApp>| async move { app.logout().await.map(Json) }),
+            )
+            .route(
+                "/api/devices/profile",
+                post(
+                    |State(app): State<ClientApp>, Json(form): Json<UpdateProfileForm>| async move {
+                        app.update_profile(form).await.map(Json)
+                    },
+                ),
+            )
+            .route(
+                "/api/devices/delete",
+                post(
+                    |State(app): State<ClientApp>, Json(form): Json<DeleteDeviceForm>| async move {
+                        app.delete_offline_device(form).await.map(Json)
+                    },
+                ),
+            )
+            .route(
+                "/api/ssh/open",
+                post(
+                    |State(app): State<ClientApp>, Json(form): Json<OpenSshForm>| async move {
+                        app.open_ssh(form)
+                            .await
+                            .map(|()| Json(serde_json::json!({ "ok": true })))
+                    },
+                ),
+            )
+            .route(
+                "/api/mcp-config",
+                get(|State(app): State<ClientApp>| async move { app.mcp_config().map(Json) }),
+            )
+            .with_state(self.clone())
     }
 
-    pub async fn shutdown(&self) {}
+    pub async fn shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        self.wakeup.notify_waiters();
+        self.supervisor.lock().await.stop().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn client_login_profile_sync_and_logout_against_server() {
+        let temp = std::env::temp_dir().join(format!("starbridge-client-e2e-{}", uuid::Uuid::new_v4()));
+        // Minimal mock Headscale for bootstrap
+        let hs_router = Router::new().route(
+            "/api/v1/user",
+            get(|| async { Json(serde_json::json!({ "users": [{ "id": 1, "name": "u-alice-2bd806c9" }] })) })
+                .post(|| async { Json(serde_json::json!({ "user": { "id": 1, "name": "u-alice-2bd806c9" } })) }),
+        );
+        let hs_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hs_url = format!("http://{}", hs_listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(hs_listener, hs_router).await.unwrap() });
+
+        let srv_state = starbridge_server::AppState::load(starbridge_server::ServerConfig {
+            data_dir: temp.join("server"),
+            headscale_api_url: hs_url,
+            headscale_control_url: "https://hs.example.com".into(),
+            headscale_api_key: String::new(),
+            allow_registration: true,
+        })
+        .await
+        .unwrap();
+        let srv_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_url = format!("http://{}", srv_listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(srv_listener, starbridge_server::app(srv_state))
+                .await
+                .unwrap();
+        });
+
+        let client_root = temp.join("client");
+        let app = ClientApp::load(client_root.clone()).await.unwrap();
+        assert_eq!(app.snapshot().await.server_url, "");
+
+        let health = app
+            .probe_server(ProbeForm {
+                server_url: srv_url.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(health.allow_registration);
+
+        let snap = app
+            .register(RegisterForm {
+                server_url: srv_url.clone(),
+                username: "alice".into(),
+                password: "password123".into(),
+                confirm_password: "password123".into(),
+            })
+            .await
+            .unwrap();
+        assert!(snap.logged_in);
+        assert_eq!(snap.username.as_deref(), Some("alice"));
+        assert!(client_root.join("session.enc").is_file());
+        assert!(client_root.join("device-profiles.json").is_file());
+
+        let self_peer = snap.self_device.peer_name.clone();
+        let renamed = app
+            .update_profile(UpdateProfileForm {
+                peer_name: self_peer,
+                display_name: "侠客喵主力机".into(),
+                note: "主力开发环境".into(),
+                direct_only: true,
+                ssh_user: "zack".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(renamed.self_device.display_name, "侠客喵主力机");
+        assert_eq!(renamed.self_device.note, "主力开发环境");
+        assert!(renamed.self_device.direct_only);
+
+        let after_logout = app.logout().await.unwrap();
+        assert!(!after_logout.logged_in);
+        assert_eq!(after_logout.server_url, srv_url);
+        assert!(!client_root.join("session.enc").exists());
+        assert!(!client_root.join("device-profiles.json").exists());
+
+        app.shutdown().await;
+        let _ = tokio::fs::remove_dir_all(temp).await;
+    }
 }
