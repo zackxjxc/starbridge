@@ -22,7 +22,7 @@ class ServerPackageTests(unittest.TestCase):
         self.output = self.root / "output"
 
     def test_server_archive_is_pure_single_binary_with_headscale_policy_and_no_frps(self):
-        for platform in ("linux-arm64", "windows-x86_64"):
+        for platform in ("linux-arm64", "linux-x86_64", "windows-x86_64"):
             with self.subTest(platform=platform):
                 archive = package_server.package(self.binary, self.output, platform=platform)
                 suffix = ".exe" if platform == "windows-x86_64" else ""
@@ -78,7 +78,7 @@ class ReleaseValidationTests(unittest.TestCase):
             root = Path(directory)
             version = release_metadata.release_version()
             names = release_metadata.asset_names(version)
-            self.assertEqual(len(names), 3)
+            self.assertEqual(len(names), 5)
             for name in names[:-1]:
                 (root / name).write_bytes(b"fixture")
             with self.assertRaisesRegex(SystemExit, "发布物不完整"):
@@ -91,7 +91,7 @@ class ReleaseValidationTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "额外文件"):
                 release_metadata.checksums(root, version)
 
-    def test_complete_set_produces_repeatable_checksums_for_exactly_three_packages(self):
+    def test_complete_set_produces_repeatable_checksums_for_exactly_five_packages(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             version = release_metadata.release_version()
@@ -101,21 +101,28 @@ class ReleaseValidationTests(unittest.TestCase):
                 {
                     f"StarBridge-client-{version}-windows-x86_64.zip",
                     f"StarBridge-client-{version}-darwin-arm64.zip",
+                    f"StarBridge-client-{version}-darwin-x86_64.zip",
                     f"StarBridge-server-{version}-linux-arm64.tar.gz",
+                    f"StarBridge-server-{version}-linux-x86_64.tar.gz",
                 },
             )
             for name in names:
                 (root / name).write_bytes(name.encode())
             checksums = release_metadata.checksums(root, version)
             before = checksums.read_bytes()
-            self.assertEqual(len(before.splitlines()), 3)
+            self.assertEqual(len(before.splitlines()), 5)
             for line in before.decode().splitlines():
                 digest, name = line.split("  ")
                 self.assertEqual(digest, hashlib.sha256(name.encode()).hexdigest())
             self.assertEqual(release_metadata.checksums(root, version).read_bytes(), before)
 
     def test_minimal_toml_fallback_matches_stdlib_on_repo_manifests(self):
-        for rel in ("Cargo.toml", "vendor/manifest.toml", "vendor/manifest.darwin-arm64.toml"):
+        for rel in (
+            "Cargo.toml",
+            "vendor/manifest.toml",
+            "vendor/manifest.darwin-arm64.toml",
+            "vendor/manifest.darwin-x86_64.toml",
+        ):
             path = release_metadata.REPO / rel
             fallback = fetch_runtime._parse_minimal_toml(path.read_text(encoding="utf-8"))
             loaded = fetch_runtime.load_toml(path)

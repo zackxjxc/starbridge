@@ -1,0 +1,11 @@
+# macOS x86_64 (Intel) 运行时锁定清单。
+# 与 darwin-arm64 共用同一份官方 Tailscale 源码标签与 SHA-256，
+# 构建时通过 Go (GOARCH=amd64) 编译 cmd/tailscaled 与 cmd/tailscale 并随应用包统一签名。
+
+[[artifact]]
+name = "tailscale"
+version = "1.106.6"
+platform = "darwin-x86_64"
+url = "https://github.com/tailscale/tailscale/archive/refs/tags/v1.106.6.tar.gz"
+sha256 = "cf9175a76c7167d0bd11d95b084cd896925ed04c48536df7031004345362e18d"
+build = "tailscale-go"

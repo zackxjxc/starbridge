@@ -399,18 +399,16 @@ impl ClientApp {
                 }
             };
 
-        // Sync Headscale-assigned DNS label (e.g. `macbook-pro-1`) if updated.
+        // Sync Headscale-assigned DNS label (e.g. `macbook-pro-1`) if updated,
+        // and clean up any temporary unjoined placeholder profile to avoid ghost offline entries.
         let mut active_peer_name = peer_name;
         if let Some(self_node) = &status.self_node {
             if !self_node.peer_name.is_empty() && self_node.peer_name != active_peer_name {
+                let old_peer = active_peer_name.clone();
+                let old_is_real_peer = status.peers.iter().any(|p| p.peer_name == old_peer);
                 active_peer_name = self_node.peer_name.clone();
-                let new_id = identity::LocalIdentity {
-                    peer_name: active_peer_name.clone(),
-                };
-                let _ = identity::save_identity(&self.root, &new_id).await;
-                self.inner.write().await.identity = new_id;
-                let _ = self.supervisor.lock().await.ensure_running(&active_peer_name).await;
-                let _ = self.call_bootstrap(&session, &active_peer_name, false).await;
+                self.adopt_assigned_peer_name(&session, &old_peer, &active_peer_name, old_is_real_peer)
+                    .await;
             }
         }
 
@@ -447,6 +445,25 @@ impl ClientApp {
                             .await
                             {
                                 status = refreshed;
+                                if let Some(self_node) = &status.self_node {
+                                    if !self_node.peer_name.is_empty()
+                                        && self_node.peer_name != active_peer_name
+                                    {
+                                        let old_peer = active_peer_name.clone();
+                                        let old_is_real_peer = status
+                                            .peers
+                                            .iter()
+                                            .any(|p| p.peer_name == old_peer);
+                                        active_peer_name = self_node.peer_name.clone();
+                                        self.adopt_assigned_peer_name(
+                                            &session,
+                                            &old_peer,
+                                            &active_peer_name,
+                                            old_is_real_peer,
+                                        )
+                                        .await;
+                                    }
+                                }
                             }
                         }
                     }
@@ -473,6 +490,43 @@ impl ClientApp {
             guard.network_state = "connecting".into();
         }
         guard.live_status = Some(status);
+    }
+
+    async fn adopt_assigned_peer_name(
+        &self,
+        session: &secure_store::SavedSession,
+        old_peer: &str,
+        assigned_peer: &str,
+        old_is_real_peer: bool,
+    ) {
+        let new_id = identity::LocalIdentity {
+            peer_name: assigned_peer.to_string(),
+        };
+        let _ = identity::save_identity(&self.root, &new_id).await;
+        self.inner.write().await.identity = new_id;
+        let _ = self
+            .supervisor
+            .lock()
+            .await
+            .ensure_running(assigned_peer)
+            .await;
+        let _ = self.call_bootstrap(session, assigned_peer, false).await;
+
+        // 若旧节点名并非同账号下其他真实节点，说明只是入网前临时创建的占位 profile，顺手清理避免出现离线幽灵设备。
+        if !old_is_real_peer && !old_peer.is_empty() && old_peer != assigned_peer {
+            if let Ok(resp) = self
+                .http
+                .delete(format!("{}/api/v1/devices/{old_peer}", session.server_url))
+                .bearer_auth(&session.access_token)
+                .send()
+                .await
+            {
+                if let Ok(updated) = Self::parse_api_response::<DeviceProfilesResponse>(resp).await {
+                    let _ = tailscale::write_cached_profiles(&self.root, &updated.profiles).await;
+                    self.inner.write().await.profiles = updated.profiles;
+                }
+            }
+        }
     }
 
     async fn save_config(&self, config: &ClientConfig) -> anyhow::Result<()> {

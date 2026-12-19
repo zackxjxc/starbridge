@@ -236,7 +236,7 @@ def verify_windows_authenticode(binaries: list[Path]) -> None:
             raise SystemExit(f"{binary.name} 官方数字签名校验未通过: {detail}")
 
 
-def build_tailscale_go(unpacked: Path, version: str) -> Path:
+def build_tailscale_go(unpacked: Path, version: str, platform: str = "darwin-arm64") -> Path:
     go_mods = [path.parent for path in unpacked.rglob("go.mod") if (path.parent / "cmd/tailscaled").is_dir()]
     if len(go_mods) != 1:
         raise SystemExit("Tailscale 源码归档中未找到唯一的根目录 go.mod")
@@ -244,9 +244,10 @@ def build_tailscale_go(unpacked: Path, version: str) -> Path:
     out_dir = unpacked / "go_built"
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    goarch = "amd64" if platform.endswith("x86_64") or platform.endswith("amd64") else "arm64"
     env = os.environ.copy()
     env["GOOS"] = "darwin"
-    env["GOARCH"] = "arm64"
+    env["GOARCH"] = goarch
     env["CGO_ENABLED"] = "0"
     env["GOTOOLCHAIN"] = "auto"
     env["TS_PERMIT_TOOLCHAIN_MISMATCH"] = "1"
@@ -255,7 +256,7 @@ def build_tailscale_go(unpacked: Path, version: str) -> Path:
     for target_name, pkg in (("tailscaled", "./cmd/tailscaled"), ("tailscale", "./cmd/tailscale")):
         dest = out_dir / target_name
         cmd = ["go", "build", "-trimpath", f"-ldflags={ldflags}", "-o", str(dest), pkg]
-        print(f"编译 Tailscale ({target_name}): {' '.join(cmd)}")
+        print(f"编译 Tailscale ({target_name}, darwin/{goarch}): {' '.join(cmd)}")
         res = subprocess.run(cmd, cwd=source, env=env, capture_output=True, text=True)
         if res.returncode != 0:
             raise SystemExit(f"编译 {target_name} 失败: {(res.stdout + res.stderr)[-2000:]}")
@@ -322,7 +323,11 @@ def fetch(artifact: dict[str, str], cache: Path, output: Path) -> dict[str, str]
                 else:
                     bundle.extractall(unpacked, members=safe_members)
             if build_mode == "tailscale-go":
-                search_root = build_tailscale_go(unpacked, artifact["version"])
+                search_root = build_tailscale_go(
+                    unpacked,
+                    artifact["version"],
+                    artifact.get("platform", "darwin-arm64"),
+                )
                 expected_bins = ("tailscaled", "tailscale")
             else:
                 expected_bins = ("tailscaled", "tailscale")

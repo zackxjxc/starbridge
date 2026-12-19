@@ -24,7 +24,17 @@ CLIENT_RUNTIME = {
 LICENSES = {"tailscale": ("LICENSE",)}
 
 
-def package(binary: Path, runtime: Path, cache: Path, output: Path, signing_identity: str = "-") -> Path:
+def package(
+    binary: Path,
+    runtime: Path,
+    cache: Path,
+    output: Path,
+    signing_identity: str = "-",
+    arch: str = "arm64",
+    manifest_path: Path | None = None,
+) -> Path:
+    if arch not in ("arm64", "x86_64"):
+        raise SystemExit(f"不支持的 macOS 目标架构: {arch}（仅支持 arm64 或 x86_64）")
     if output.suffix != ".app" or output.exists() or output.is_symlink():
         raise SystemExit("输出必须是尚不存在的 .app 路径；请使用新的 --output，保留已有应用和数据")
     if not binary.is_file():
@@ -34,7 +44,8 @@ def package(binary: Path, runtime: Path, cache: Path, output: Path, signing_iden
         raise SystemExit(f"缺少 MCP 组件: {mcp_binary}，请使用 --bins 完整构建客户端")
 
     manifest = json.loads((runtime / "runtime-manifest.json").read_text(encoding="utf-8"))
-    locked = parse_manifest(REPO / "vendor/manifest.darwin-arm64.toml")
+    locked_file = manifest_path or (REPO / f"vendor/manifest.darwin-{arch}.toml")
+    locked = parse_manifest(locked_file)
     records = []
     licenses = {}
 
@@ -79,7 +90,7 @@ def package(binary: Path, runtime: Path, cache: Path, output: Path, signing_iden
         mcp_binary,
         *(runtime / filename for names in CLIENT_RUNTIME.values() for filename in names),
     ]:
-        subprocess.run(["lipo", str(source), "-verify_arch", "arm64"], check=True, capture_output=True)
+        subprocess.run(["lipo", str(source), "-verify_arch", arch], check=True, capture_output=True)
 
     config = json.loads((REPO / "client/tauri.conf.json").read_text(encoding="utf-8"))
     version = load_toml(REPO / "Cargo.toml")["workspace"]["package"]["version"]
@@ -172,6 +183,18 @@ def main() -> int:
     parser.add_argument("--cache", type=Path, default=REPO / ".cache/runtime")
     parser.add_argument("--output", type=Path, default=REPO / "dist/StarBridge.app")
     parser.add_argument(
+        "--arch",
+        choices=("arm64", "x86_64"),
+        default="arm64",
+        help="目标 macOS 架构（arm64 或 x86_64）",
+    )
+    parser.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="可选：显式指定 macOS 运行时锁定清单路径",
+    )
+    parser.add_argument(
         "--signing-identity",
         default="-",
         help="正式包使用固定 Developer ID Application 身份；默认 - 为本地 ad-hoc 签名",
@@ -186,6 +209,8 @@ def main() -> int:
             args.cache.resolve(),
             args.output.absolute(),
             args.signing_identity,
+            arch=args.arch,
+            manifest_path=args.manifest.resolve() if args.manifest else None,
         )
     except subprocess.CalledProcessError as error:
         raise SystemExit(f"打包命令失败: {error.cmd}\n{error.stderr.decode(errors='replace')}") from error

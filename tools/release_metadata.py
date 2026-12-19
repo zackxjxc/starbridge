@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate release versions and the complete three-package release set."""
+"""Validate release versions and the complete five-package release set."""
 
 from __future__ import annotations
 
@@ -15,7 +15,9 @@ REPO = Path(__file__).resolve().parents[1]
 PACKAGES = (
     ("client", "windows-x86_64", ".zip"),
     ("client", "darwin-arm64", ".zip"),
+    ("client", "darwin-x86_64", ".zip"),
     ("server", "linux-arm64", ".tar.gz"),
+    ("server", "linux-x86_64", ".tar.gz"),
 )
 
 

@@ -147,7 +147,8 @@ class MacPackageTests(unittest.TestCase):
         }
         out_dir = self.root / "fetched-runtime"
 
-        def fake_build(unpacked: Path, version: str) -> Path:
+        def fake_build(unpacked: Path, version: str, platform: str = "darwin-arm64") -> Path:
+            self.assertEqual(platform, "darwin-arm64")
             self.assertFalse((unpacked / "tailscale-1.106.6" / ".stignore").exists())
             built = unpacked / "go_built"
             built.mkdir(parents=True, exist_ok=True)
