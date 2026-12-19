@@ -11,6 +11,7 @@ pub mod desktop;
 pub mod identity;
 pub mod process;
 pub mod secure_store;
+pub mod tailscale;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]

@@ -1,5 +1,7 @@
 # 外部运行时目录
 
-这里保存经过版本锁定和哈希校验后、供发布构建使用的 FRP/OpenSSH 运行时文件。
+这里保存经过版本锁定和 SHA-256 哈希校验的客户端 Tailscale 运行时清单（`tailscaled` 与 `tailscale`）。
 
-当前阶段不把可执行文件直接提交到 Git。发布脚本根据 [../docs/dependencies-and-packaging.md](../docs/dependencies-and-packaging.md) 中约定的清单下载、校验并复制它们。构建缓存可以放在工作区外；运行中的客户端不从互联网自动下载依赖。
+仓库不直接提交二进制可执行文件：
+- Windows (`vendor/manifest.toml`)：锁定官方 MSI 安装包，静态解包提取原厂数字签名二进制并校验 `Tailscale Inc.` Authenticode 签名；
+- macOS (`vendor/manifest.darwin-arm64.toml`)：锁定官方 GitHub Release 源码归档，在打包阶段使用 Go 编译并由 `codesign` 统一签名。

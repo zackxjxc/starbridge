@@ -322,9 +322,9 @@ Headscale 要求 `user.name` 与节点 MagicDNS 标签符合 **RFC 1123 DNS Labe
 - [x] 编写基于本地 Mock Headscale Axum 服务的完整服务端集成测试（覆盖注册开关、中文用户名映射、Pre-Auth Key 申请、设备重命名唯一性校验、离线节点移除）。
 
 ### Phase 3：`tailscaled` 运行时获取脚本与客户端守护引擎
-- [ ] 改造 `vendor/manifest.toml`（锁定官方 Windows AMD64 `.msi` URL + SHA-256）、`vendor/manifest.darwin-arm64.toml`（锁定官方 GitHub Release 源码 `.tar.gz` + SHA-256）与 `tools/fetch_runtime.py`（Windows 静态解包 MSI 并校验 Tailscale Inc. 官方 Authenticode 数字签名；macOS 执行 Go 编译）。
-- [ ] 重写 `client/src/secure_store.rs`：移除 macOS Keychain FFI，实现跨平台 `0600` + `chacha20poly1305` 本地会话存储（仅存 `server_url`、`username`、`access_token`）及单元测试。
-- [ ] 新增 `client/src/tailscale.rs`：实现双平台隔离 `--socket` / `--state`、动态回环 SOCKS5 端口分配、`runtime.json` 原子更新、`tailscale status --json` 解析、Watchdog 自动拉起/重连及登出 `tailscale logout` 清理。
+- [x] 改造 `vendor/manifest.toml`（锁定官方 Windows AMD64 `.msi` URL + SHA-256）、`vendor/manifest.darwin-arm64.toml`（锁定官方 GitHub Release 源码 `.tar.gz` + SHA-256）与 `tools/fetch_runtime.py`（Windows 静态解包 MSI 并校验 Tailscale Inc. 官方 Authenticode 数字签名；macOS 执行 Go 编译）。
+- [x] 重写 `client/src/secure_store.rs`：移除 macOS Keychain FFI，实现跨平台 `0600` + `chacha20poly1305` 本地会话存储（仅存 `server_url`、`username`、`access_token`）及单元测试。
+- [x] 新增 `client/src/tailscale.rs`：实现双平台隔离 `--socket` / `--state`、动态回环 SOCKS5 端口分配、`runtime.json` 原子更新、`tailscale status --json` 解析、Watchdog 自动拉起/重连及登出 `tailscale logout` 清理。
 
 ### Phase 4：实现 `starbridge-mcp`（`proxy` 桥接 + MCP `stdio` 服务）
 - [ ] 新增 `client/src/bin/starbridge-mcp.rs`（公共逻辑可复用 `starbridge_client` 库模块）：

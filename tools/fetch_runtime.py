@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Fetch locked FRP/OpenSSH artifacts for a local build.
-
-The example manifest intentionally contains placeholders. It fails closed until a
-developer fills in an exact release URL and SHA-256 value.
-"""
+"""Fetch and verify locked Tailscale runtime binaries for local builds and release packaging."""
 
 from __future__ import annotations
 
@@ -11,15 +7,15 @@ import argparse
 import hashlib
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
-import tempfile
 import tarfile
-import urllib.request
+import tempfile
 from urllib.parse import urlparse
+import urllib.request
 import zipfile
-from pathlib import Path
 
 
 def parse_manifest(path: Path) -> list[dict[str, str]]:
@@ -33,7 +29,7 @@ def parse_manifest(path: Path) -> list[dict[str, str]]:
     data = tomllib.loads(path.read_text(encoding="utf-8"))
     artifacts = data.get("artifact", [])
     if not isinstance(artifacts, list):
-        raise SystemExit("vendor/manifest.toml 中的 artifact 必须是数组")
+        raise SystemExit(f"{path} 中的 artifact 必须是数组")
     return artifacts
 
 
@@ -45,7 +41,7 @@ def validate(artifact: dict[str, str]) -> None:
     if artifact["version"].startswith(("vX.", "vA.")) or artifact["version"] == "latest":
         raise SystemExit("依赖清单仍是示例版本，请先填入已审核版本")
     if artifact["sha256"] == "..." or len(artifact["sha256"]) != 64:
-        raise SystemExit(f"{artifact['name']} 的 SHA-256 不是完整值")
+        raise SystemExit(f"{artifact['name']} 的 SHA-256 不是完整 64 位十六进制值")
     if not artifact["url"].startswith("https://"):
         raise SystemExit(f"{artifact['name']} 必须使用 HTTPS 下载地址")
 
@@ -58,44 +54,99 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-# 执行端内置 sshd 需要的程序；macOS 上没有官方预编译包，只能从源码构建。
-OPENSSH_TARGETS = ("sshd", "sshd-session", "sshd-auth", "ssh-keygen", "sftp-server")
-
-
-def build_openssh(unpacked: Path) -> None:
-    sources = [path.parent for path in unpacked.rglob("configure")]
-    if len(sources) != 1:
-        raise SystemExit("OpenSSH 源码包中没有唯一的 configure")
-    source = sources[0]
-    environment = os.environ.copy()
-    if sys.platform == "darwin":
-        # FRP requires macOS 12; avoid tying portable SSH to the build machine's OS.
-        environment.setdefault("MACOSX_DEPLOYMENT_TARGET", "12.0")
-    if sys.platform == "darwin" and not environment.get("SDKROOT"):
-        # Use the SDK from the selected Xcode, rather than an unrelated CLT SDK.
-        sdk = subprocess.run(
-            ["xcrun", "--sdk", "macosx", "--show-sdk-path"],
-            capture_output=True, text=True, check=True,
+def extract_windows_msi(archive: Path, unpacked: Path) -> None:
+    target = unpacked / "msi_extracted"
+    seven_zip = shutil.which("7z") or shutil.which("7za")
+    if seven_zip:
+        target.mkdir(parents=True, exist_ok=True)
+        res = subprocess.run(
+            [seven_zip, "x", "-y", f"-o{target}", str(archive.resolve())],
+            capture_output=True,
+            text=True,
         )
-        environment["SDKROOT"] = sdk.stdout.strip()
-    # StarBridge 只用 ed25519 密钥，内置加密实现足够，不依赖系统没有提供头文件的 OpenSSL。
-    steps = (
-        ["./configure", "--without-openssl", "--prefix=/opt/starbridge-openssh"],
-        ["make", f"-j{os.cpu_count() or 2}", *OPENSSH_TARGETS],
+        found = {p.name.lower() for p in target.rglob("*") if p.is_file()}
+        if res.returncode == 0 and {"tailscaled.exe", "tailscale.exe"}.issubset(found):
+            return
+        shutil.rmtree(target, ignore_errors=True)
+
+    if sys.platform != "win32":
+        raise SystemExit("非 Windows 环境解包 MSI 需要先安装 7z")
+
+    target.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        "msiexec.exe",
+        "/a",
+        str(archive.resolve()),
+        "/qn",
+        f"TARGETDIR={target.resolve()}",
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise SystemExit(f"静态解包 Tailscale MSI 失败 (exit {res.returncode}): {res.stderr.strip()}")
+
+
+def verify_windows_authenticode(binaries: list[Path]) -> None:
+    if sys.platform != "win32":
+        return
+    for binary in binaries:
+        script = (
+            "$ErrorActionPreference = 'Stop'; "
+            f"$sig = Get-AuthenticodeSignature -LiteralPath '{str(binary.resolve()).replace(chr(39), chr(39)*2)}'; "
+            "$subject = if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { '' }; "
+            "if ($sig.Status -ne 'Valid' -or $subject -notlike '*Tailscale Inc.*') { "
+            "  Write-Error \"Signature invalid: status=$($sig.Status) subject=$subject\"; exit 1 "
+            "}"
+        )
+        res = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout).strip()
+            raise SystemExit(f"{binary.name} 官方数字签名校验未通过: {detail}")
+
+
+def build_tailscale_go(unpacked: Path, version: str) -> Path:
+    go_mods = [path.parent for path in unpacked.rglob("go.mod") if (path.parent / "cmd/tailscaled").is_dir()]
+    if len(go_mods) != 1:
+        raise SystemExit("Tailscale 源码归档中未找到唯一的根目录 go.mod")
+    source = go_mods[0]
+    out_dir = unpacked / "go_built"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    env = os.environ.copy()
+    env["GOOS"] = "darwin"
+    env["GOARCH"] = "arm64"
+    env["CGO_ENABLED"] = "0"
+    ldflags = f"-s -w -X tailscale.com/version.longStamp={version} -X tailscale.com/version.shortStamp={version}"
+
+    for target_name, pkg in (("tailscaled", "./cmd/tailscaled"), ("tailscale", "./cmd/tailscale")):
+        dest = out_dir / target_name
+        cmd = ["go", "build", "-trimpath", f"-ldflags={ldflags}", "-o", str(dest), pkg]
+        print(f"编译 Tailscale ({target_name}): {' '.join(cmd)}")
+        res = subprocess.run(cmd, cwd=source, env=env, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise SystemExit(f"编译 {target_name} 失败: {(res.stdout + res.stderr)[-2000:]}")
+        dest.chmod(0o755)
+
+    license_src = source / "LICENSE"
+    if license_src.is_file():
+        shutil.copy2(license_src, out_dir / "LICENSE")
+    return out_dir
+
+
+def resolve_tailscale_license(search_root: Path, version: str) -> bytes:
+    for candidate_name in ("LICENSE", "LICENSE.txt", "NOTICE.txt"):
+        matches = [p for p in search_root.rglob(candidate_name) if p.is_file() and p.stat().st_size > 0]
+        if matches:
+            return matches[0].read_bytes()
+    notice = (
+        f"Tailscale {version}\n"
+        "Licensed under the BSD 3-Clause License by Tailscale Inc.\n"
+        f"Source & full license terms: https://github.com/tailscale/tailscale/blob/v{version}/LICENSE\n"
     )
-    for step in steps:
-        print(f"构建 OpenSSH: {' '.join(step)}")
-        result = subprocess.run(step, cwd=source, env=environment, capture_output=True, text=True)
-        if result.returncode != 0:
-            raise SystemExit(f"OpenSSH 构建失败（{step[0]}）：{(result.stdout + result.stderr)[-2000:]}")
-    for name in OPENSSH_TARGETS:
-        built = source / name
-        if not built.is_file():
-            raise SystemExit(f"OpenSSH 构建后缺少 {name}")
-    # 只保留构建产物，避免源码树里的同名文件被复制进运行时目录。
-    for candidate in list(unpacked.rglob("*")):
-        if candidate.is_file() and candidate.name in OPENSSH_TARGETS and candidate.parent != source:
-            candidate.unlink()
+    return notice.encode("utf-8")
 
 
 def fetch(artifact: dict[str, str], cache: Path, output: Path) -> dict[str, str]:
@@ -107,16 +158,23 @@ def fetch(artifact: dict[str, str], cache: Path, output: Path) -> dict[str, str]
         urllib.request.urlretrieve(artifact["url"], archive)
     actual = sha256(archive)
     if actual.lower() != artifact["sha256"].lower():
-        raise SystemExit(f"{artifact['name']} SHA-256 校验失败: {actual}")
+        raise SystemExit(f"{artifact['name']} SHA-256 校验失败: 期望 {artifact['sha256']}，实际 {actual}")
+
+    build_mode = artifact.get("build", "")
     with tempfile.TemporaryDirectory(prefix="starbridge-runtime-") as directory:
         unpacked = Path(directory)
-        if zipfile.is_zipfile(archive):
+        search_root = unpacked
+        if build_mode == "tailscale-msi" or archive.suffix.lower() == ".msi":
+            extract_windows_msi(archive, unpacked)
+            expected_bins = ("tailscaled.exe", "tailscale.exe")
+        elif zipfile.is_zipfile(archive):
             with zipfile.ZipFile(archive) as bundle:
                 for member in bundle.infolist():
                     destination = (unpacked / member.filename).resolve()
                     if not destination.is_relative_to(unpacked.resolve()):
                         raise SystemExit(f"压缩包路径越界: {member.filename}")
                 bundle.extractall(unpacked)
+            expected_bins = ("tailscaled.exe", "tailscale.exe", "tailscaled", "tailscale")
         elif tarfile.is_tarfile(archive):
             with tarfile.open(archive) as bundle:
                 for member in bundle.getmembers():
@@ -124,60 +182,65 @@ def fetch(artifact: dict[str, str], cache: Path, output: Path) -> dict[str, str]
                     if not destination.is_relative_to(unpacked.resolve()):
                         raise SystemExit(f"归档路径越界: {member.name}")
                 bundle.extractall(unpacked, filter="data")
+            if build_mode == "tailscale-go":
+                search_root = build_tailscale_go(unpacked, artifact["version"])
+                expected_bins = ("tailscaled", "tailscale")
+            else:
+                expected_bins = ("tailscaled", "tailscale")
         else:
             raise SystemExit(f"不支持的运行时归档格式: {archive.name}")
-        if artifact.get("build") == "openssh-portable":
-            build_openssh(unpacked)
+
         output.mkdir(parents=True, exist_ok=True)
-        allowed = {
-            "frpc.exe",
-            "frps.exe",
-            "frpc",
-            "frps",
-            "ssh.exe",
-            "sftp.exe",
-            "scp.exe",
-            "ssh-keygen.exe",
-            "sshd.exe",
-            "sshd-session.exe",
-            "sshd-auth.exe",
-            "sftp-server.exe",
-            "ssh-shellhost.exe",
-            "libcrypto.dll",
-            "ssh",
-            "sftp",
-            "scp",
-            "ssh-keygen",
-            "sshd",
-            "sshd-session",
-            "sshd-auth",
-            "sftp-server",
-        }
         copied: list[str] = []
-        for candidate in unpacked.rglob("*"):
-            if candidate.is_file() and candidate.name in allowed:
+        for candidate in search_root.rglob("*"):
+            if candidate.is_file() and candidate.name in expected_bins and candidate.name not in copied:
                 destination = output / candidate.name
-                # 先删除旧文件，避免目标是软链接时写穿到链接指向的位置。
                 destination.unlink(missing_ok=True)
                 shutil.copy2(candidate, destination)
+                if not destination.name.endswith(".exe"):
+                    destination.chmod(0o755)
                 copied.append(candidate.name)
-        if not copied:
-            raise SystemExit(f"{artifact['name']} 压缩包中没有允许的运行时文件")
+
+        if build_mode == "tailscale-msi" or archive.suffix.lower() == ".msi":
+            if set(copied) != {"tailscaled.exe", "tailscale.exe"}:
+                raise SystemExit(f"MSI 解包后未找到完整的 tailscaled.exe / tailscale.exe (实际: {copied})")
+            verify_windows_authenticode([output / "tailscaled.exe", output / "tailscale.exe"])
+        elif build_mode == "tailscale-go":
+            if set(copied) != {"tailscaled", "tailscale"}:
+                raise SystemExit(f"Go 构建后未找到完整的 tailscaled / tailscale (实际: {copied})")
+        elif not copied:
+            raise SystemExit(f"{artifact['name']} 归档中未找到允许的运行时二进制")
+
+        license_bytes = resolve_tailscale_license(unpacked, artifact["version"])
+        license_dest = output / "LICENSE"
+        license_dest.unlink(missing_ok=True)
+        license_dest.write_bytes(license_bytes)
+        copied.sort()
+
     return {
-        "name": artifact["name"], "version": artifact["version"], "url": artifact["url"],
-        "sha256": actual, "files": copied,
+        "name": artifact["name"],
+        "version": artifact["version"],
+        "platform": artifact["platform"],
+        "url": artifact["url"],
+        "sha256": actual,
+        "files": copied,
         "file_sha256": {name: sha256(output / name) for name in copied},
+        "license_sha256": sha256(output / "LICENSE"),
     }
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, default=Path("vendor/manifest.toml"))
     parser.add_argument("--cache", type=Path, default=Path(".cache/runtime"))
-    parser.add_argument("--output", type=Path, default=Path("runtime"))
+    parser.add_argument("--output", type=Path, default=Path("state/runtime"))
     args = parser.parse_args()
     records = [fetch(artifact, args.cache, args.output) for artifact in parse_manifest(args.manifest)]
-    (args.output / "runtime-manifest.json").write_text(json.dumps(records, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    (args.output / "runtime-manifest.json").write_text(
+        json.dumps(records, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
     return 0
 
 
