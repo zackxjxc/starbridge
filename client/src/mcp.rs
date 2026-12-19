@@ -1,6 +1,6 @@
 //! Core implementation for `starbridge-mcp`:
 //! 1. `proxy <host> <port>`: local SOCKS5 bridge + bidirectional `direct_only` compliance circuit breaker.
-//! 2. MCP JSON-RPC 2.0 `stdio` server (`list_devices` & `ssh_exec`).
+//! 2. MCP JSON-RPC 2.0 `stdio` server (`list_remote_devices` & `remote_ssh_exec`).
 use crate::{
     identity,
     tailscale::{
@@ -164,7 +164,7 @@ pub fn resolve_peer<'a>(
     None
 }
 
-/// Resolve `(peer_id, display_name, default_ssh_user)` for `ssh_exec`, supporting devices from profiles or live status.
+/// Resolve `(peer_id, display_name, default_ssh_user)` for `remote_ssh_exec`, supporting devices from profiles or live status.
 pub fn resolve_ssh_target(
     query: &str,
     profiles: &HashMap<String, DeviceProfile>,
@@ -199,7 +199,7 @@ pub fn resolve_ssh_target(
     }
 
     anyhow::bail!(
-        "未找到名为「{target}」的远端设备，请先调用 list_devices 查看当前账号下的可用设备名称"
+        "未找到名为「{target}」的远端设备，请先调用 list_remote_devices 查看当前账号下的可用设备名称"
     )
 }
 
@@ -572,7 +572,7 @@ pub async fn execute_ssh_command(
     let proxy_opt = build_proxy_command_option(&mcp_exe, explicit_data_dir);
     let ssh_bin = locate_system_ssh();
     if let Err(err) = crate::account::ensure_system_ssh_available(&ssh_bin) {
-        tracing::error!(ssh_bin = %ssh_bin.display(), error = %err, "MCP ssh_exec 失败：系统未安装原生 ssh 客户端");
+        tracing::error!(ssh_bin = %ssh_bin.display(), error = %err, "MCP remote_ssh_exec 失败：系统未安装原生 ssh 客户端");
         return Err(err);
     }
 
@@ -653,13 +653,13 @@ pub async fn execute_ssh_command(
     })
 }
 
-const MCP_SERVER_INSTRUCTIONS: &str = "StarBridge connects your own computers (Windows/macOS/Linux) over an encrypted peer-to-peer mesh with passwordless embedded SSH. When the user asks to run commands, build, test, inspect files, or check status on another computer (e.g. a Mac, home PC, or office machine), call `list_devices` first to discover online devices, their OS, notes, and connection modes, then call `ssh_exec` targeting the matched device name or peer_id.";
+const MCP_SERVER_INSTRUCTIONS: &str = "StarBridge connects your own computers (Windows/macOS/Linux) over an encrypted peer-to-peer mesh with passwordless embedded SSH. When the user asks to run commands, build, test, inspect files, or check status on another computer (e.g. a Mac, home PC, or office machine), call `list_remote_devices` first to discover online devices, their OS, notes, and connection modes, then call `remote_ssh_exec` targeting the matched device name or peer_id.";
 
 pub fn tools_list_result() -> Value {
     json!({
         "tools": [
             {
-                "name": "list_devices",
+                "name": "list_remote_devices",
                 "description": "列出当前 StarBridge 账号下所有在线/离线电脑（含业务名称、备注、OS 系统类型、内网/公网直连或中转状态与延迟）。当用户要求连接另一台电脑（如 Mac、公司机、家里电脑）执行编译、测试或排查任务时，请先调用此工具确认目标设备名称与在线状态。",
                 "inputSchema": {
                     "type": "object",
@@ -668,14 +668,14 @@ pub fn tools_list_result() -> Value {
                 }
             },
             {
-                "name": "ssh_exec",
-                "description": "通过 StarBridge 加密通道在用户的另一台远端电脑上免密执行 Shell 命令（如编译构建、运行测试、查看文件/日志、检查环境）并返回退出码与标准输出/错误。如不确定目标设备名，请先调用 list_devices 获取 name 或 peer_id。",
+                "name": "remote_ssh_exec",
+                "description": "通过 StarBridge 加密通道在用户的另一台远端电脑上免密执行 Shell 命令（如编译构建、运行测试、查看文件/日志、检查环境）并返回退出码与标准输出/错误。如不确定目标设备名，请先调用 list_remote_devices 获取 name 或 peer_id。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "device": {
                             "type": "string",
-                            "description": "目标设备的业务名称（如 \"公司 Mac\"）或底层 peer_id（由 list_devices 返回）"
+                            "description": "目标设备的业务名称（如 \"公司 Mac\"）或底层 peer_id（由 list_remote_devices 返回）"
                         },
                         "command": {
                             "type": "string",
@@ -759,7 +759,7 @@ pub async fn handle_jsonrpc_message(
             let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
 
             let tool_outcome: anyhow::Result<String> = match tool_name {
-                "list_devices" => async {
+                "list_remote_devices" => async {
                     let runtime = read_runtime_info(data_root).await?;
                     let profiles = read_cached_profiles(data_root).await?;
                     let probes = read_ping_probes(data_root).await;
@@ -772,9 +772,9 @@ pub async fn handle_jsonrpc_message(
                     Ok(serde_json::to_string_pretty(&list)?)
                 }
                 .await,
-                "ssh_exec" => async {
+                "remote_ssh_exec" => async {
                     let parsed: SshExecArgs = serde_json::from_value(arguments)
-                        .map_err(|err| anyhow::anyhow!("ssh_exec 参数格式错误: {err}"))?;
+                        .map_err(|err| anyhow::anyhow!("remote_ssh_exec 参数格式错误: {err}"))?;
                     let res = execute_ssh_command(data_root, explicit_data_dir, parsed).await?;
                     Ok(serde_json::to_string_pretty(&res)?)
                 }
@@ -970,7 +970,7 @@ mod tests {
         assert!(effective_direct_only("win-9c4e12", "zack-mbp", &profiles));
         assert!(!effective_direct_only("zack-mbp", "zack-mbp", &profiles));
 
-        // Verify `list_devices` never leaks 100.64.x.y internal Tailscale IPv4!
+        // Verify `list_remote_devices` never leaks 100.64.x.y internal Tailscale IPv4!
         let status = ParsedTailscaleStatus {
             backend_state: "Running".into(),
             self_node: Some(ParsedPeerNode {
@@ -1105,8 +1105,8 @@ mod tests {
         .unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 2);
-        assert_eq!(tools[0]["name"], "list_devices");
-        assert_eq!(tools[1]["name"], "ssh_exec");
+        assert_eq!(tools[0]["name"], "list_remote_devices");
+        assert_eq!(tools[1]["name"], "remote_ssh_exec");
 
         // 4. tools/call when runtime.json is absent returns isError: true cleanly without crashing JSON-RPC
         let call_resp = handle_jsonrpc_message(
@@ -1117,7 +1117,7 @@ mod tests {
                 "id": 3,
                 "method": "tools/call",
                 "params": {
-                    "name": "list_devices",
+                    "name": "list_remote_devices",
                     "arguments": {}
                 }
             }),
