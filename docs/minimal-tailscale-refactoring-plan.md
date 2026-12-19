@@ -327,10 +327,10 @@ Headscale 要求 `user.name` 与节点 MagicDNS 标签符合 **RFC 1123 DNS Labe
 - [x] 新增 `client/src/tailscale.rs`：实现双平台隔离 `--socket` / `--state`、动态回环 SOCKS5 端口分配、`runtime.json` 原子更新、`tailscale status --json` 解析、Watchdog 自动拉起/重连及登出 `tailscale logout` 清理。
 
 ### Phase 4：实现 `starbridge-mcp`（`proxy` 桥接 + MCP `stdio` 服务）
-- [ ] 新增 `client/src/bin/starbridge-mcp.rs`（公共逻辑可复用 `starbridge_client` 库模块）：
+- [x] 新增 `client/src/bin/starbridge-mcp.rs`（公共逻辑可复用 `starbridge_client` 库模块）：
   - `starbridge-mcp proxy <host> <port>`：读 `runtime.json` 与 `device-profiles.json`、解析节点 `100.64.x.y`、执行双向 `direct_only` 合规保护（建连前 `tailscale ping --until-direct` + 转发期 `CurAddr` 秒级熔断巡检）、标准 SOCKS5 `CONNECT` 与双向流复制；
   - 默认模式：标准 MCP JSON-RPC 2.0 `stdio` 服务端，实现 `initialize`、`notifications/initialized`、`tools/list`、`tools/call`（`list_devices` 与 `ssh_exec`，含 `kill_on_drop` 超时强杀与 64KB UTF-8 安全截断）。
-- [ ] 编写 SOCKS5 握手协议、UTF-8 截断、名称到 `peer_id` 映射及 MCP JSON-RPC 协议单测。
+- [x] 编写 SOCKS5 握手协议、UTF-8 截断、名称到 `peer_id` 映射及 MCP JSON-RPC 协议单测。
 
 ### Phase 5：桌面端三大 Bug 修复与两页式极简 UI 重写
 - [ ] 重写 `client/src/lib.rs`、`client/src/account.rs`、`client/src/main.rs` 与 `client/src/desktop.rs`：

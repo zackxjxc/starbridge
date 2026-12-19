@@ -9,6 +9,7 @@ pub mod data_directory;
 #[cfg(feature = "desktop")]
 pub mod desktop;
 pub mod identity;
+pub mod mcp;
 pub mod process;
 pub mod secure_store;
 pub mod tailscale;
