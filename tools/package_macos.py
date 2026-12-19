@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package the Apple Silicon client and verified runtime as a signed local .app."""
+"""Package the Apple Silicon client, starbridge-mcp, and Tailscale runtime as a signed .app and .zip."""
 
 from __future__ import annotations
 
@@ -20,22 +20,25 @@ from fetch_runtime import parse_manifest, sha256
 
 REPO = Path(__file__).resolve().parents[1]
 CLIENT_RUNTIME = {
-    "frp": ("frpc",),
-    "openssh": ("sshd", "sshd-session", "sshd-auth", "ssh-keygen", "sftp-server"),
+    "tailscale": ("tailscaled", "tailscale"),
 }
-LICENSES = {"frp": ("LICENSE",), "openssh": ("LICENCE",)}
+LICENSES = {"tailscale": ("LICENSE",)}
 
 
 def package(binary: Path, runtime: Path, cache: Path, output: Path, signing_identity: str = "-") -> Path:
     if output.suffix != ".app" or output.exists() or output.is_symlink():
         raise SystemExit("输出必须是尚不存在的 .app 路径；请使用新的 --output，保留已有应用和数据")
     if not binary.is_file():
-        raise SystemExit(f"缺少客户端: {binary}，请先执行 cargo build --release -p starbridge-client")
+        raise SystemExit(f"缺少客户端: {binary}，请先执行 cargo build --release -p starbridge-client --bins")
+    mcp_binary = binary.with_name("starbridge-mcp")
+    if not mcp_binary.is_file():
+        raise SystemExit(f"缺少 MCP 组件: {mcp_binary}，请使用 --bins 完整构建客户端")
+
     manifest = json.loads((runtime / "runtime-manifest.json").read_text(encoding="utf-8"))
     locked = parse_manifest(REPO / "vendor/manifest.darwin-arm64.toml")
     records = []
     licenses = {}
-    # Validate all inputs before creating a bundle. Do not package server binaries or user state.
+
     for artifact in locked:
         name = artifact["name"]
         matches = [record for record in manifest if record.get("name") == name]
@@ -55,70 +58,109 @@ def package(binary: Path, runtime: Path, cache: Path, output: Path, signing_iden
         with tarfile.open(archive) as bundle:
             licenses[name] = {}
             for filename in LICENSES[name]:
-                members = [member for member in bundle.getmembers()
-                           if member.isfile() and Path(member.name).name == filename]
-                if len(members) != 1:
-                    raise SystemExit(f"{name} 来源包缺少唯一的许可证 {filename}")
+                members = [
+                    member
+                    for member in bundle.getmembers()
+                    if member.isfile() and Path(member.name).name == filename
+                ]
+                if not members:
+                    raise SystemExit(f"{name} 来源包缺少许可证 {filename}")
+                # Prefer top-level repository LICENSE when sub-packages also have LICENSE files.
+                members.sort(key=lambda m: len(Path(m.name).parts))
                 with bundle.extractfile(members[0]) as source:
                     licenses[name][filename] = source.read()
         record["files"] = list(CLIENT_RUNTIME[name])
-        record["file_sha256"] = {filename: record["file_sha256"][filename]
-                                 for filename in record["files"]}
+        record["file_sha256"] = {
+            filename: record["file_sha256"][filename] for filename in record["files"]
+        }
         records.append(record)
 
-    for source in [binary, *(runtime / filename for names in CLIENT_RUNTIME.values() for filename in names)]:
+    for source in [
+        binary,
+        mcp_binary,
+        *(runtime / filename for names in CLIENT_RUNTIME.values() for filename in names),
+    ]:
         subprocess.run(["lipo", str(source), "-verify_arch", "arm64"], check=True, capture_output=True)
+
     config = json.loads((REPO / "client/tauri.conf.json").read_text(encoding="utf-8"))
     version = tomllib.loads((REPO / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
     output.parent.mkdir(parents=True, exist_ok=True)
+
     with tempfile.TemporaryDirectory(prefix=".starbridge-package-", dir=output.parent) as temporary:
         app = Path(temporary) / "StarBridge.app"
         contents = app / "Contents"
+        macos_dir = contents / "MacOS"
         resources = contents / "Resources"
         bundled_runtime = resources / "runtime"
         bundled_runtime.mkdir(parents=True)
-        executable = contents / "MacOS" / "starbridge"
-        executable.parent.mkdir()
+        macos_dir.mkdir(parents=True)
+
+        executable = macos_dir / "starbridge"
         shutil.copy2(binary, executable)
         executable.chmod(0o755)
+
+        bundled_mcp = macos_dir / "starbridge-mcp"
+        shutil.copy2(mcp_binary, bundled_mcp)
+        bundled_mcp.chmod(0o755)
+        subprocess.run(
+            ["codesign", "--force", "--sign", signing_identity, str(bundled_mcp)],
+            check=True,
+            capture_output=True,
+        )
+
         shutil.copy2(REPO / "client/icons/icon.icns", resources / "icon.icns")
         for record in records:
             for filename in record["files"]:
                 destination = bundled_runtime / filename
                 shutil.copy2(runtime / filename, destination)
                 destination.chmod(0o755)
-                subprocess.run(["codesign", "--force", "--sign", signing_identity, str(destination)],
-                               check=True, capture_output=True)
-            # Signing changes Mach-O bytes; record hashes of the distributed files.
-            record["file_sha256"] = {filename: sha256(bundled_runtime / filename)
-                                     for filename in record["files"]}
+                subprocess.run(
+                    ["codesign", "--force", "--sign", signing_identity, str(destination)],
+                    check=True,
+                    capture_output=True,
+                )
+            record["file_sha256"] = {
+                filename: sha256(bundled_runtime / filename) for filename in record["files"]
+            }
+
         manifest_bytes = (json.dumps(records, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         (bundled_runtime / "runtime-manifest.json").write_bytes(manifest_bytes)
         (resources / "runtime-manifest.json").write_bytes(manifest_bytes)
+
         for component, files in licenses.items():
             destination = resources / "licenses" / component
             destination.mkdir(parents=True)
             for filename, data in files.items():
                 (destination / filename).write_bytes(data)
-        (contents / "Info.plist").write_bytes(plistlib.dumps({
-            "CFBundleName": config["productName"],
-            "CFBundleDisplayName": config["productName"],
-            "CFBundleIdentifier": config["identifier"],
-            "CFBundleExecutable": "starbridge",
-            "CFBundleIconFile": "icon.icns",
-            "CFBundlePackageType": "APPL",
-            "CFBundleShortVersionString": version,
-            "CFBundleVersion": version,
-            "LSMinimumSystemVersion": "12.0",
-            "NSHighResolutionCapable": True,
-        }))
+
+        (contents / "Info.plist").write_bytes(
+            plistlib.dumps(
+                {
+                    "CFBundleName": config["productName"],
+                    "CFBundleDisplayName": config["productName"],
+                    "CFBundleIdentifier": config["identifier"],
+                    "CFBundleExecutable": "starbridge",
+                    "CFBundleIconFile": "icon.icns",
+                    "CFBundlePackageType": "APPL",
+                    "CFBundleShortVersionString": version,
+                    "CFBundleVersion": version,
+                    "LSMinimumSystemVersion": "12.0",
+                    "NSHighResolutionCapable": True,
+                }
+            )
+        )
         subprocess.run(["codesign", "--force", "--sign", signing_identity, str(app)], check=True, capture_output=True)
-        subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)],
-                       check=True, capture_output=True)
+        subprocess.run(
+            ["codesign", "--verify", "--deep", "--strict", str(app)],
+            check=True,
+            capture_output=True,
+        )
         archive = Path(temporary) / "StarBridge.zip"
-        # ditto preserves executable permissions and the app bundle layout.
-        subprocess.run(["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", str(app), str(archive)],
-                       check=True, capture_output=True)
+        subprocess.run(
+            ["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", str(app), str(archive)],
+            check=True,
+            capture_output=True,
+        )
         app.rename(output)
         archive.replace(output.with_suffix(".zip"))
     return output.with_suffix(".zip")
@@ -130,13 +172,22 @@ def main() -> int:
     parser.add_argument("--runtime", type=Path, default=REPO / "state/runtime")
     parser.add_argument("--cache", type=Path, default=REPO / ".cache/runtime")
     parser.add_argument("--output", type=Path, default=REPO / "dist/StarBridge.app")
-    parser.add_argument("--signing-identity", default="-", help="正式包使用固定 Developer ID Application 身份；默认 - 为本地 ad-hoc 签名")
+    parser.add_argument(
+        "--signing-identity",
+        default="-",
+        help="正式包使用固定 Developer ID Application 身份；默认 - 为本地 ad-hoc 签名",
+    )
     args = parser.parse_args()
     if sys.platform != "darwin":
         parser.error("macOS 打包需要在配备 Xcode 命令行工具的 Mac 上运行")
     try:
-        archive = package(args.binary.resolve(), args.runtime.resolve(), args.cache.resolve(),
-                          args.output.absolute(), args.signing_identity)
+        archive = package(
+            args.binary.resolve(),
+            args.runtime.resolve(),
+            args.cache.resolve(),
+            args.output.absolute(),
+            args.signing_identity,
+        )
     except subprocess.CalledProcessError as error:
         raise SystemExit(f"打包命令失败: {error.cmd}\n{error.stderr.decode(errors='replace')}") from error
     print(args.output)

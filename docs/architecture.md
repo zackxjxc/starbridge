@@ -1,56 +1,37 @@
-# StarBridge 新版架构
+# StarBridge 架构总览
 
-2026-10-26 已确认的新客户端交互和会话准入规则见 [客户端交互与会话占用规则](client-experience-and-session-rules.md)。该文档优先于本文中的旧交互或并发目标；下文区分当前实现和待实施目标，不表示新规则已经落地。
+StarBridge 采用「极简控制面网关 + 用户态隔离 `tailscaled` + 原生系统 SSH + 本地 MCP 服务」架构，彻底剥离私有数据转发层与旧版内置 OpenSSH 副本。
 
-## 组件和进程
+## 1. 控制面与数据面分离
 
-一期分为中心服务和统一设备节点。中心服务器运行一个 `starbridge-server` 和一个长期运行的 `frps`；每台设备在同一个 Tauri 桌面进程中运行 UI 和 Rust 核心。每台设备同时准备 SSH 登录密钥和本机 SSH 服务，登记实际可用的 `ssh_client`、`ssh_server` 能力。同账户设备可以互相发起连接，设备身份不再固定为某种角色。
+1. **控制面（`starbridge-server` + Headscale）**：
+   - `starbridge-server` 仅维护 Argon2id 账号、Bearer 会话、账号到 Headscale 用户的确定性 RFC 1123 映射（`u-<slug>-<hash8>`），以及同账号下的设备属性映射表（`DeviceProfile`）。
+   - 客户端仅在首次入网或 `tailscaled` 处于 `NeedsLogin` 状态时调用 `POST /api/v1/tailscale/bootstrap` 申请 10 分钟单次有效的 Headscale Pre-Auth Key，日常重连直接复用本地 `tailscaled.state` 中的 NodeKey，**零心跳轮询**。
+   - Headscale 加载静态 ACL `deploy/headscale/policy.hujson`（`src: ["autogroup:member"] -> dst: ["autogroup:self"], ip: ["tcp:22"]`），在网络层强制实现多租户隔离与仅限 SSH 22 端口通信。
 
-端侧可调用本机的 OpenSSH 客户端；本机默认以当前用户权限启动随包携带的 `sshd`，无需管理员安装系统服务；设置 `STARBRIDGE_SSH_PORT` 时改为转发到本机已有的 SSH 服务。StarBridge 不把 SSH 数据协议重新实现为自己的协议，只为本地 SSH 客户端提供一个可用的本地目标地址。
+2. **数据面（用户态 `tailscaled` + 系统原生 `ssh` / `sshd`）**：
+   - 客户端以普通用户权限拉起 `tailscaled --tun=userspace-networking --socks5-server=127.0.0.1:<DYNAMIC_PORT>`，使用独立命名管道（Windows `\\.\pipe\starbridge-ts-<HASH8>`）或短路径 Unix Socket（macOS `/tmp/starbridge-<UID>-<HASH8>/tailscaled.sock`），不修改系统路由表，也不干扰机器上已安装的官方 Tailscale。
+   - 运行时信息与设备业务名缓存原子写入用户数据目录（`<DataDir>/runtime.json` 与 `<DataDir>/device-profiles.json`，权限 `0600`），会话凭证采用 `chacha20poly1305` 对称加密存储（`<DataDir>/session.enc` + `<DataDir>/secret.key`，绝不落盘明文密码，亦不触发 macOS Keychain 弹窗）。
 
-## 控制平面和数据平面
+## 2. 双层设备命名模型
 
-端侧 StarBridge 与中心 StarBridge 通过 HTTPS 请求和 WebSocket 长连接完成登录、设备登记、心跳、设备列表、连接请求和状态通知。StarBridge 之间交换的是身份、策略和会话状态，不承载 SSH 字节流。
+- **对内固定节点标识（`peer_name`）**：首次启动从系统主机名清洗出符合 RFC 1123 的纯小写标签（纯中文主机名自动回退 `{os}-{hex6}`），并随 Headscale 分配的 `DNSName` 首段同步固化。底层 `ssh` 与 `~/.ssh/known_hosts` 始终绑定该不可变标识，修改业务名称永不破坏 SSH 主机指纹。
+- **对外唯一业务名称（`display_name`）与隐形备注（`note`）**：支持任意中英文重命名（服务端强校验同账号内唯一不重名）与 120 字以内单行备注；客户端界面与 MCP 默认视图隐藏 `100.64.x.y` 虚拟内网 IP。
 
-端侧 `frpc` 与中心 `frps` 建立 FRP 原生控制连接。两端的 FRP 数据路径先尝试 XTCP 直连；直连失败且策略允许时，数据改走 FRPS 中继。SSH、SFTP 或 SCP 产生的 TCP 字节只经过 FRP 数据路径，不经过中心 StarBridge 的 HTTP 业务接口。
+## 3. `starbridge-mcp` 与双向「仅限直连」合规保护
 
-## 公网入口
+`starbridge-mcp` 同时承担两项职责：
 
-```text
-443   nginx，代理 StarBridge HTTPS 服务和 /admin 管理页面
-17851 frps 原生 TCP/TLS 入口
-17850 StarBridge 服务的本机开发/回环端口，不作为公网入口
-```
+1. **`starbridge-mcp proxy <host> <port>`（SSH `ProxyCommand` 桥接与合规守门员）**：
+   - 自动解析业务名称或 `peer_name` 到目标节点 `100.64.x.y` 并向本地 `tailscaled` SOCKS5 发起标准 RFC 1928 `CONNECT`；
+   - **双向 `direct_only` 强制校验**：只要本机或目标机任一方开启「仅限直连」，当 `CurAddr` 为空时先执行 `tailscale ping --until-direct` 预打洞（仅发空白打洞信令），未建立点对点直连则直接拒绝建连（**0 字节业务数据上公网**）；会话存活期间每秒巡检 `CurAddr`，直连一旦跌落回中转立即主动切断本地流。
 
-生产环境由 nginx 终止 HTTPS，并将 `/` 和 `/admin` 转发给中心 StarBridge 的回环监听地址。frpc 直接连接 `starbridge.example.invalid:17851`；用户界面不要求用户填写这个端口。
+2. **MCP JSON-RPC 2.0 `stdio` 服务**：
+   - `list_devices`：零延迟结合本地 `device-profiles.json` 与 `tailscale status --json`，返回本机与同账号所有设备的名称、备注、在线状态、直连/中转模式与默认 SSH 用户；
+   - `ssh_exec`：通过 `tokio::process::Command` 调用系统原生 `ssh`（`BatchMode=yes` + `ProxyCommand`），内置 `kill_on_drop` 超时强杀、64 KB UTF-8 字符边界安全截断与公钥免密配置引导提示。
 
-## Tauri 客户端和无界面模式
+## 4. 桌面常驻与跨平台体验
 
-端侧 StarBridge 默认打开 Tauri 2 原生窗口，静态 UI 随可执行文件内嵌，通过 Tauri IPC 调用 Rust 核心，访问中心服务和管理 `frpc`、`sshd` 子进程。桌面模式不监听本地 HTTP 控制台端口，不启动外部浏览器；中心服务器及其管理页面不参与这次客户端迁移。
-
-当前交互为固定 900×600 窗口：同尺寸登录／注册页进入双栏设备列表主界面，服务地址内置且不在 UI 暴露。左栏以本机置顶展示设备、统计和搜索，不设多选框；右栏承载本机或单设备信息、连接前配置、批量进度与导出。具体行为以 [客户端 UI 与交互定稿](client-ui-and-interaction-spec.md) 为准。
-
-Windows 桌面窗口由 Tauri 配置 `decorations(false)` 与 `shadow(true)`，维持固定 900×600 客户区，禁止调整大小和最大化；系统负责阴影、圆角与细描边。仅 Windows 原生入口注入只读 `__STARBRIDGE_FRAMELESS__` 标记，前端据此在唯一的 36 像素品牌／账号栏中启用拖动、最小化和关闭。macOS 使用 `TitleBarStyle::Overlay`、`hidden_title(true)` 及原生窗控位置配置，将红黄绿按钮与应用内容融合为唯一的 44 像素顶栏；只读 `__STARBRIDGE_MACOS_OVERLAY__` 标记启用左侧避让和拖动，不启用 Windows 网页窗控。Linux 保留现有系统装饰，浏览器预览不显示原生窗控。默认本机首页采用紧凑布局，备注框内部滚动，详情容器继续允许纵向滚动。
-
-`--headless` 保留本地 HTTP 控制台与原有版本化 REST API，供联调和自动化使用，`--no-browser` 兼容该模式。两种入口复用登录、配置、设备、会话和传输逻辑；`--no-default-features` 可构建不依赖 Tauri 系统库的无界面客户端。
-
-便携版默认将设备数据写入当前用户的系统目录：Windows `%LOCALAPPDATA%/StarBridge`，macOS `~/Library/Application Support/StarBridge`。同一用户从不同程序目录启动共用默认身份和实例锁。显式 `--data-dir` 为开发联调提供独立身份隔离域，旧双实例启动脚本仍使用各自的显式目录。机器识别、凭据验证、旧数据迁移及冲突处理见 [设备身份与迁移](machine-identity.md)。运行时依次查找数据目录、其父目录和可执行文件旁的 `runtime/`。关闭桌面窗口时先停止后台任务，再清理受管子进程，避免窗口退出后留下隧道或 SSH 服务。
-
-## 统一设备与会话准入
-
-会话保留 `initiator_node_id` 和 `target_node_id`，分别决定本次路由的 visitor 和 proxy。创建会话时验证发起设备的身份令牌，不能由中心代选设备。客户端按会话管理 `frpc` 子进程、本地 visitor 端口及 SSH 配置。
-
-当前实现允许同一设备同时出现在不同会话两侧，A→B 与 B→A 可以同时存在、独立断开；重复同向连接会替换旧会话。这是旧的自由混合会话设计，后续按新规格调整：A→B 后 A 仍可连接空闲 C/D，但 B 暂不能发起新连接，其他设备也不能连接已参与会话的 A/B；同向重复请求复用已有会话。协商开始即预占，服务端原子校验和创建，关闭、失败、超时或掉线释放相应占用；A 最后一条出站会话结束后恢复空闲。详细准入、批量取消和验收矩阵以 [新规格](client-experience-and-session-rules.md) 为准。
-
-## 传输适配器
-
-核心层使用统一的 `TransportAdapter` 接口，第一期实现 `InternetFrp`，后续预留 `LanDirect` 和 `VmChannel`。节点、会话、能力和状态模型不绑定某一种网络入口，二期局域网和三期虚拟机间控制需要重新评审后再实现。
-
-## 测试顺序
-
-1. 用 localhost 启动中心 StarBridge 和本地 frps。
-2. 启动两个端侧实例，验证登录、登记、心跳和状态同步。
-3. 验证 FRP 中继连接和 SSH 业务链路。
-4. 加入 XTCP 直连测试，验证直连成功、失败回退、直连禁用和中继禁用。
-5. 验证 UI 的直连/中转状态、断线提示和复制全部可连接设备信息。
-6. 最后部署到线上域名和 Linux 服务器。
+- 默认紧凑工具窗 `LogicalSize(480, 600)`（最小 `400×480`，可自由缩放并在跨屏 DPI 切换时自动校验复位）；
+- 支持 `tauri-plugin-autostart` 开机携带 `--minimized` 静默驻留托盘；macOS 进出托盘自动切换 `ActivationPolicy::Accessory` 与 `Regular`，无 Dock 残留图标；
+- 后台每 15 秒温和探测本机 `127.0.0.1:22`，未开启系统 SSH 服务时给出单行非侵入提示。

@@ -54,16 +54,19 @@ jobs:
             runner: windows-2022
             manifest: vendor/manifest.toml
             client: true
+            server: false
             extension: .exe
           - platform: darwin-arm64
             runner: macos-15
             manifest: vendor/manifest.darwin-arm64.toml
             client: true
+            server: false
             extension: ''
           - platform: linux-arm64
             runner: ubuntu-24.04-arm
-            manifest: vendor/manifest.linux-arm64.toml
+            manifest: ''
             client: false
+            server: true
             extension: ''
     defaults:
       run:
@@ -78,6 +81,11 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
+      - name: Setup Go toolchain for macOS Tailscale build
+        if: runner.os == 'macOS'
+        uses: actions/setup-go@4dc6199c7b1a012772edbd06daecab0f50c9053c # v6
+        with:
+          go-version: '1.25.x'
       - name: Install pinned Rust toolchain
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
@@ -85,14 +93,17 @@ jobs:
       - name: Test protocol and server
         run: cargo test --locked -p starbridge-protocol -p starbridge-server
       - name: Build server
+        if: matrix.server
         run: cargo build --locked --release -p starbridge-server
-      - name: Build desktop client and SSH session launcher
+      - name: Build desktop client and starbridge-mcp
         if: matrix.client
         run: cargo build --locked --release -p starbridge-client --bins
-      - name: Check native client binary
+      - name: Check native client and MCP binaries
         if: matrix.client
-        run: ./target/release/starbridge-client${{ matrix.extension }} --version
-      - name: Fetch and verify client runtime
+        run: |
+          ./target/release/starbridge-client${{ matrix.extension }} --version
+          ./target/release/starbridge-mcp${{ matrix.extension }} --version
+      - name: Fetch and verify Tailscale client runtime
         if: matrix.client
         run: python tools/fetch_runtime.py --manifest '${{ matrix.manifest }}' --output state/runtime
       - name: Package Windows client
@@ -101,11 +112,12 @@ jobs:
       - name: Package macOS client (ad-hoc signature)
         if: runner.os == 'macOS'
         run: python tools/package_macos.py --output "dist/release/StarBridge-client-$RELEASE_VERSION-darwin-arm64.app"
-      - name: Package server with verified FRPS
+      - name: Package Linux ARM64 server
+        if: matrix.server
         run: >-
           python tools/package_server.py
-          --binary target/release/starbridge-server${{ matrix.extension }}
-          --manifest '${{ matrix.manifest }}'
+          --binary target/release/starbridge-server
+          --platform linux-arm64
           --verify-executables
       - name: Upload package archives
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -140,7 +152,7 @@ jobs:
           pattern: packages-*
           merge-multiple: true
           path: dist/release
-      - name: Require all five packages and write SHA-256 checksums
+      - name: Require all three packages and write SHA-256 checksums
         run: python tools/release_metadata.py checksums
       - name: Save complete set for manual builds
         if: github.event_name == 'workflow_dispatch'

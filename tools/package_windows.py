@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Assemble a portable Tauri client directory and ZIP, without an installer.
+"""Assemble a portable Windows Tauri client + MCP directory and ZIP archive.
 
-Run after `cargo build --release -p starbridge-client` and
-`python tools/fetch_runtime.py --output state/runtime`.
+Run after `cargo build --release -p starbridge-client --bins` and
+`python tools/fetch_runtime.py --manifest vendor/manifest.toml --output state/runtime`.
 """
 
 from __future__ import annotations
@@ -10,43 +10,70 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+from pathlib import Path
 import shutil
 import sys
 import zipfile
-from pathlib import Path
 
-# 端侧只带 frpc 和 OpenSSH；frps 只属于中心部署包。
 CLIENT_RUNTIME = (
-    "frpc.exe",
-    "ssh.exe",
-    "scp.exe",
-    "sftp.exe",
-    "ssh-keygen.exe",
-    "sshd.exe",
-    "sshd-session.exe",
-    "sshd-auth.exe",
-    "sftp-server.exe",
-    "ssh-shellhost.exe",
-    "libcrypto.dll",
+    "tailscaled.exe",
+    "tailscale.exe",
 )
 
-LICENSES = {
-    "frp": ("frp_0.71.1_windows_amd64.zip", ("LICENSE",)),
-    "openssh": ("OpenSSH-Win64.zip", ("LICENSE.txt", "NOTICE.txt")),
-}
-
 PRIVATE_DATA_NAMES = {
-    "state", "controller-data", "executor-data", "ssh", "config.json", "identity.json",
-    "identity.secure", "auth.json", "auth.secure", "machine.json",
-    "instance-scope.json", "migrated-to.json", "legacy-migration.json",
+    "state",
+    "tailscale",
+    "tailscaled.state",
+    "controller-data",
+    "executor-data",
+    "ssh",
+    "config.json",
+    "identity.json",
+    "identity.secure",
+    "auth.json",
+    "auth.secure",
+    "session.enc",
+    "secret.key",
+    "runtime.json",
+    "device-profiles.json",
+    "machine.json",
+    "instance-scope.json",
+    "migrated-to.json",
+    "legacy-migration.json",
 }
 
 
 def contains_client_data(directory: Path) -> bool:
     return directory.exists() and any(
-        path.name.lower() in PRIVATE_DATA_NAMES or path.suffix.lower() == ".secure"
+        path.name.lower() in PRIVATE_DATA_NAMES
+        or path.suffix.lower() in {".secure", ".enc", ".key", ".state"}
         for path in directory.rglob("*")
     )
+
+
+def resolve_license_bytes(runtime_dir: Path, cache_dir: Path, manifest: list[dict]) -> bytes:
+    runtime_license = runtime_dir / "LICENSE"
+    if runtime_license.is_file():
+        data = runtime_license.read_bytes()
+        expected_sha = next(
+            (r.get("license_sha256") for r in manifest if r.get("name") == "tailscale" and r.get("license_sha256")),
+            None,
+        )
+        if expected_sha and hashlib.sha256(data).hexdigest() != expected_sha:
+            raise SystemExit("Tailscale 许可证文件校验失败，请重新运行 tools/fetch_runtime.py")
+        if data:
+            return data
+
+    for record in manifest:
+        url = record.get("url", "")
+        archive_name = url.rsplit("/", 1)[-1] if url else ""
+        if archive_name and (cache_dir / archive_name).is_file() and zipfile.is_zipfile(cache_dir / archive_name):
+            with zipfile.ZipFile(cache_dir / archive_name) as bundle:
+                for member in bundle.namelist():
+                    if Path(member).name in ("LICENSE", "LICENSE.txt", "NOTICE.txt"):
+                        return bundle.read(member)
+
+    raise SystemExit("缺少 Tailscale 许可证文件，请先运行 tools/fetch_runtime.py")
 
 
 def main() -> int:
@@ -58,10 +85,10 @@ def main() -> int:
     args = parser.parse_args()
 
     if not args.binary.is_file():
-        raise SystemExit(f"缺少 {args.binary}，请先运行 cargo build --release -p starbridge-client")
-    session_launcher = args.binary.with_name("starbridge-ssh-session.exe")
-    if not session_launcher.is_file():
-        raise SystemExit(f"缺少 SSH 会话启动器 {session_launcher}，请完整构建客户端")
+        raise SystemExit(f"缺少 {args.binary}，请先运行 cargo build --release -p starbridge-client --bins")
+    mcp_binary = args.binary.with_name("starbridge-mcp.exe")
+    if not mcp_binary.is_file():
+        raise SystemExit(f"缺少 MCP 组件 {mcp_binary}，请使用 --bins 完整构建客户端")
     missing = [name for name in CLIENT_RUNTIME if not (args.runtime / name).is_file()]
     if missing:
         raise SystemExit(f"运行时缺少文件: {', '.join(missing)}，请先运行 tools/fetch_runtime.py")
@@ -71,7 +98,8 @@ def main() -> int:
         raise SystemExit(f"缺少运行时清单: {manifest_path}")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     expected_files = {
-        name: digest for record in manifest
+        name: digest
+        for record in manifest
         for name, digest in record.get("file_sha256", {}).items()
         if name in CLIENT_RUNTIME
     }
@@ -81,67 +109,72 @@ def main() -> int:
         actual = hashlib.sha256((args.runtime / name).read_bytes()).hexdigest()
         if actual != expected_files[name]:
             raise SystemExit(f"运行时文件校验失败: {name}，请重新准备官方运行时")
-    for archive, _ in LICENSES.values():
-        if not (args.cache / archive).is_file():
-            raise SystemExit(f"缺少许可证来源包: {args.cache / archive}")
+
+    license_bytes = resolve_license_bytes(args.runtime, args.cache, manifest)
 
     output = args.output.resolve()
     sources = (
-        args.binary.resolve(), args.runtime.resolve(), args.cache.resolve(),
-        Path.cwd(), Path(__file__).resolve().parent.parent,
+        args.binary.resolve(),
+        mcp_binary.resolve(),
+        args.runtime.resolve(),
+        args.cache.resolve(),
+        Path.cwd(),
+        Path(__file__).resolve().parent.parent,
     )
-    if (output == output.parent or args.output.is_symlink()
-            or any(source == output or output in source.parents for source in sources)):
+    if (
+        output == output.parent
+        or args.output.is_symlink()
+        or any(source == output or output in source.parents for source in sources)
+    ):
         raise SystemExit("输出目录不能包含项目或打包输入文件，也不能是符号链接")
     if contains_client_data(args.output):
         raise SystemExit("输出目录包含客户端数据，请使用新的 --output 目录，避免删除数据或把登录状态打进 ZIP")
 
     if args.output.exists():
         shutil.rmtree(args.output)
-    runtime = args.output / "runtime"
+    runtime_out = args.output / "runtime"
     bin_dir = args.output / "bin"
-    runtime.mkdir(parents=True)
+    license_dir = args.output / "licenses" / "tailscale"
+    runtime_out.mkdir(parents=True)
     bin_dir.mkdir(parents=True)
+    license_dir.mkdir(parents=True)
+
     shutil.copy2(args.binary, args.output / "starbridge.exe")
-    shutil.copy2(session_launcher, bin_dir / session_launcher.name)
+    shutil.copy2(mcp_binary, bin_dir / "starbridge-mcp.exe")
     for name in CLIENT_RUNTIME:
-        shutil.copy2(args.runtime / name, runtime / name)
-    # Publish only runtime metadata, never unrelated fields from a used directory.
-    manifest = [
-        {**{key: record[key] for key in ("name", "component", "version", "url", "sha256") if key in record},
-         "files": [name for name in record["files"] if name in CLIENT_RUNTIME],
-         "file_sha256": {name: expected_files[name] for name in record["files"] if name in CLIENT_RUNTIME}}
-        for record in manifest if any(name in CLIENT_RUNTIME for name in record["files"])
+        shutil.copy2(args.runtime / name, runtime_out / name)
+
+    clean_manifest = [
+        {
+            **{
+                key: record[key]
+                for key in ("name", "component", "version", "platform", "url", "sha256")
+                if key in record
+            },
+            "files": [name for name in record["files"] if name in CLIENT_RUNTIME],
+            "file_sha256": {name: expected_files[name] for name in record["files"] if name in CLIENT_RUNTIME},
+        }
+        for record in manifest
+        if any(name in CLIENT_RUNTIME for name in record.get("files", []))
     ]
-    (runtime / "runtime-manifest.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    (runtime_out / "runtime-manifest.json").write_text(
+        json.dumps(clean_manifest, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+        newline="\n",
     )
-    for component, (archive, names) in LICENSES.items():
-        destination = args.output / "licenses" / component
-        destination.mkdir(parents=True)
-        with zipfile.ZipFile(args.cache / archive) as bundle:
-            for member in bundle.namelist():
-                if Path(member).name in names:
-                    (destination / Path(member).name).write_bytes(bundle.read(member))
+    (license_dir / "LICENSE").write_bytes(license_bytes)
+
     (args.output / "README.txt").write_text(
-        "StarBridge 便携客户端\n\n"
-        "完整解压 ZIP 后，双击 starbridge.exe 打开设备中心；同账户设备可以互相连接。\n"
-        "无需安装程序；请保留 runtime 和 licenses 目录。Windows 需要已安装 Microsoft Edge WebView2 Runtime。\n"
-        "使用账号密码登录或注册，连接服务已内置。最小化保留任务栏入口，关闭窗口隐藏到托盘，连接保持不变。\n"
-        "点击托盘图标打开窗口，右键选择“退出”停止连接组件并退出客户端；托盘不可用时关闭窗口将退出。\n\n"
-        "右上角「中 / EN」可切换简体中文、English 或跟随系统，选择会在这台电脑上保留。\n\n"
-        "账户和设备数据默认保存在当前用户的 %LOCALAPPDATA%\\StarBridge，与程序解压位置无关。\n"
-        "重新解压或移动程序可继续使用原有设备；请勿复制、删除或转发用户数据目录。分享时使用原始 ZIP。\n\n"
-        "StarBridge Portable Client\n\n"
-        "Extract the entire ZIP, then double-click starbridge.exe. Keep the runtime and licenses folders.\n"
-        "No installer is needed. Windows requires Microsoft Edge WebView2 Runtime.\n"
-        "Sign in or create an account. The connection service is built in.\n"
-        "Use the top-right globe / 中 / EN menu to choose English, 简体中文, or the system language.\n"
-        "Your language choice is remembered on this computer. Minimize keeps the taskbar entry; closing hides the window to the tray and keeps connections running.\n"
-        "Click the tray icon to open the window; right-click and choose Exit to stop connections and quit. If the tray is unavailable, closing exits the client.\n"
-        "Account and device data stay in %LOCALAPPDATA%\\StarBridge, independently of the extracted program folder.\n"
-        "Moving or extracting the program again preserves the device identity. Do not share or delete the user data folder.\n"
-        "Share the original ZIP, without your account data.\n",
+        "StarBridge 便携客户端 (Tailscale + MCP)\n\n"
+        "完整解压 ZIP 后，双击 starbridge.exe 启动，无需管理员权限或安装虚拟网卡。\n"
+        "请保留 bin、runtime 与 licenses 目录（Windows 10/11 需具备系统自带 OpenSSH 客户端与 WebView2 Runtime）。\n"
+        "首次启动填入自建控制面 URL、用户名与密码即可后台常驻组网；点击「复制 MCP 配置」可一键接入本地 AI。\n"
+        "用户会话与设备状态保存在 %LOCALAPPDATA%\\StarBridge，与程序解压目录无关。\n\n"
+        "StarBridge Portable Client (Tailscale + MCP)\n\n"
+        "Extract the entire ZIP and run starbridge.exe as a normal user (no admin rights or virtual NIC driver required).\n"
+        "Keep the bin, runtime, and licenses directories. Windows 10/11 built-in OpenSSH client and WebView2 Runtime are used.\n"
+        "Enter your self-hosted server URL, username, and password to join your mesh; click 'Copy MCP config' to connect local AI tools.\n"
+        "Session state stays in %LOCALAPPDATA%\\StarBridge independently of this folder.\n",
         encoding="utf-8",
         newline="\n",
     )

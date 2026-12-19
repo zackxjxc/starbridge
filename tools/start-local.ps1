@@ -18,16 +18,13 @@ function Start-StarBridgeProcess([string]$package, [string[]]$arguments) {
   return $process
 }
 
-$serverArguments = @('--listen', "127.0.0.1:$ServerPort")
-if (Test-Path 'state/runtime/frps.exe') {
-  $serverArguments += @('--frps-path', 'state/runtime/frps.exe')
-}
+$serverArguments = @('--listen', "127.0.0.1:$ServerPort", '--allow-registration')
 $server = Start-StarBridgeProcess 'starbridge-server' $serverArguments
 $deadline = (Get-Date).AddSeconds(20)
 do {
   try {
     $health = Invoke-RestMethod "http://127.0.0.1:$ServerPort/api/health" -TimeoutSec 2
-    if ($health.service -eq 'starbridge-server') { break }
+    if ($health.status -eq 'ok') { break }
   } catch { Start-Sleep -Milliseconds 250 }
 } while ((Get-Date) -lt $deadline)
 
@@ -36,8 +33,8 @@ if (-not $health) {
   throw '中心服务没有在预期时间内启动'
 }
 
-$nodeA = Start-StarBridgeProcess 'starbridge-client' @('--listen', "127.0.0.1:$NodeAPort", '--data-dir', 'state/controller-local', '--no-browser')
-$nodeB = Start-StarBridgeProcess 'starbridge-client' @('--listen', "127.0.0.1:$NodeBPort", '--data-dir', 'state/executor-local', '--no-browser')
+$nodeA = Start-StarBridgeProcess 'starbridge-client' @('--listen', "127.0.0.1:$NodeAPort", '--data-dir', 'state/node-a-local', '--headless')
+$nodeB = Start-StarBridgeProcess 'starbridge-client' @('--listen', "127.0.0.1:$NodeBPort", '--data-dir', 'state/node-b-local', '--headless')
 Write-Host '本地实例已启动。控制台地址：'
 Write-Host "  device A: http://127.0.0.1:$NodeAPort"
 Write-Host "  device B:   http://127.0.0.1:$NodeBPort"

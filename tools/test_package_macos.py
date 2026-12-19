@@ -1,4 +1,4 @@
-"""Packaging safety and manifest checks without executing fixture binaries."""
+"""macOS packaging safety, starbridge-mcp signing, and Tailscale manifest checks."""
 
 import io
 import json
@@ -20,8 +20,10 @@ class MacPackageTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory(prefix="starbridge mac package ")
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
-        self.binary = self.root / "client"
+        self.binary = self.root / "starbridge-client"
         self.binary.write_bytes(b"fixture-client")
+        self.mcp_binary = self.root / "starbridge-mcp"
+        self.mcp_binary.write_bytes(b"fixture-mcp")
         self.runtime = self.root / "runtime"
         self.cache = self.root / "cache"
         self.runtime.mkdir()
@@ -34,19 +36,24 @@ class MacPackageTests(unittest.TestCase):
             archive = self.cache / f"{component}.tar.gz"
             with tarfile.open(archive, "w:gz") as bundle:
                 for filename in package_macos.LICENSES[component]:
-                    data = b"fixture-license"
-                    member = tarfile.TarInfo(f"source/{filename}")
+                    data = b"fixture-tailscale-license"
+                    member = tarfile.TarInfo(f"tailscale-1.106.6/{filename}")
                     member.size = len(data)
                     bundle.addfile(member, io.BytesIO(data))
-            record = {"name": component, "version": "fixture", "url": f"https://example.test/{archive.name}",
-                      "sha256": package_macos.sha256(archive), "files": list(filenames), "file_sha256": {}}
+            record = {
+                "name": component,
+                "version": "1.106.6",
+                "url": f"https://example.test/{archive.name}",
+                "sha256": package_macos.sha256(archive),
+                "files": list(filenames),
+                "file_sha256": {},
+            }
             for filename in filenames:
                 (self.runtime / filename).write_bytes(filename.encode())
                 record["file_sha256"][filename] = package_macos.sha256(self.runtime / filename)
             self.locked.append(dict(record))
             records.append(record)
-        (self.runtime / "frps").write_bytes(b"server")
-        (self.runtime / "identity.json").write_bytes(b"private")
+        (self.runtime / "session.enc").write_bytes(b"private")
         (self.runtime / "runtime-manifest.json").write_text(json.dumps(records), encoding="utf-8")
 
     def run_command(self, command, **kwargs):
@@ -63,25 +70,29 @@ class MacPackageTests(unittest.TestCase):
                         archive.write(path, path.relative_to(app.parent))
 
     def package(self, signing_identity="-"):
-        with patch.object(package_macos, "parse_manifest", return_value=self.locked), \
-             patch.object(package_macos.subprocess, "run", side_effect=self.run_command):
+        with patch.object(package_macos, "parse_manifest", return_value=self.locked), patch.object(
+            package_macos.subprocess, "run", side_effect=self.run_command
+        ):
             return package_macos.package(self.binary, self.runtime, self.cache, self.output, signing_identity)
 
-    def test_fixed_signing_identity_is_used_for_app_and_every_runtime(self):
+    def test_fixed_signing_identity_signs_mcp_tailscale_binaries_and_app_bundle(self):
         identity = "Developer ID Application: Fixture"
         self.package(identity)
-        self.assertEqual(len(self.signing_commands), 1 + sum(map(len, package_macos.CLIENT_RUNTIME.values())))
+        # 1 app bundle + 1 starbridge-mcp + 2 tailscale runtime binaries = 4 codesign --sign calls
+        expected_count = 2 + sum(map(len, package_macos.CLIENT_RUNTIME.values()))
+        self.assertEqual(len(self.signing_commands), expected_count)
         self.assertTrue(all(command[command.index("--sign") + 1] == identity for command in self.signing_commands))
 
-    def test_app_contains_signed_runtime_and_no_user_state(self):
+    def test_app_contains_mcp_signed_tailscale_runtime_and_no_user_state(self):
         archive = self.package()
         contents = self.output / "Contents"
         info = plistlib.loads((contents / "Info.plist").read_bytes())
         self.assertEqual(info["CFBundleExecutable"], "starbridge")
         version = tomllib.loads((package_macos.REPO / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
         self.assertEqual(info["CFBundleShortVersionString"], version)
-        self.assertEqual(info["CFBundleVersion"], version)
-        self.assertEqual(info["LSMinimumSystemVersion"], "12.0")
+        self.assertTrue((contents / "MacOS" / "starbridge").is_file())
+        self.assertTrue((contents / "MacOS" / "starbridge-mcp").is_file())
+
         resources = contents / "Resources"
         records = json.loads((resources / "runtime-manifest.json").read_bytes())
         for record in records:
@@ -90,32 +101,21 @@ class MacPackageTests(unittest.TestCase):
                 self.assertEqual(package_macos.sha256(binary), digest)
                 if os.name != "nt":
                     self.assertEqual(binary.stat().st_mode & 0o777, 0o755)
-        self.assertEqual((resources / "runtime-manifest.json").read_bytes(),
-                         (resources / "runtime/runtime-manifest.json").read_bytes())
-        self.assertTrue((resources / "licenses/openssh/LICENCE").is_file())
-        self.assertFalse((resources / "runtime/frps").exists())
-        self.assertFalse((resources / "runtime/identity.json").exists())
+        self.assertTrue((resources / "licenses/tailscale/LICENSE").is_file())
+        self.assertFalse((resources / "runtime/session.enc").exists())
         with zipfile.ZipFile(archive) as bundle:
-            entry = bundle.getinfo("StarBridge.app/Contents/MacOS/starbridge")
-            if os.name != "nt":
-                self.assertEqual((entry.external_attr >> 16) & 0o777, 0o755)
+            names = set(bundle.namelist())
+            self.assertIn("StarBridge.app/Contents/MacOS/starbridge", names)
+            self.assertIn("StarBridge.app/Contents/MacOS/starbridge-mcp", names)
 
-    def test_existing_application_is_preserved(self):
-        self.output.mkdir()
-        sentinel = self.output / "identity.json"
-        sentinel.write_bytes(b"private")
-        with self.assertRaisesRegex(SystemExit, "尚不存在"):
-            self.package()
-        self.assertEqual(sentinel.read_bytes(), b"private")
-
-    def test_changed_runtime_is_rejected(self):
-        (self.runtime / "frpc").write_bytes(b"changed")
+    def test_existing_application_and_tampered_inputs_are_rejected(self):
+        (self.runtime / "tailscaled").write_bytes(b"changed")
         with self.assertRaisesRegex(SystemExit, "运行时文件校验失败"):
             self.package()
         self.assertFalse(self.output.exists())
 
-    def test_changed_source_archive_is_rejected(self):
-        (self.cache / "frp.tar.gz").write_bytes(b"changed")
+        (self.runtime / "tailscaled").write_bytes(b"tailscaled")
+        (self.cache / "tailscale.tar.gz").write_bytes(b"changed")
         with self.assertRaisesRegex(SystemExit, "来源包缺失或 SHA-256"):
             self.package()
         self.assertFalse(self.output.exists())

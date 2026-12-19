@@ -340,8 +340,8 @@ Headscale 要求 `user.name` 与节点 MagicDNS 标签符合 **RFC 1123 DNS Labe
 - [x] 重写 `client-ui/index.html`、`client-ui/style.css`、`client-ui/app.js`、`client-ui/i18n.js`：落地清爽的两页式界面（3 框登录/注册页 + 已登录设备列表页，支持行内改名、选填隐形备注、`仅限直连` 开关、离线设备移除及中英双语切换），并更新 `tools/test_client_ui.cjs` / `tools/test_client_i18n.cjs`。
 
 ### Phase 6：打包流水线精简与全链路验收
-- [ ] 更新 `tools/package_windows.py`、`tools/package_macos.py`、`tools/package_server.py`、`tools/release_metadata.py` 及 `tools/test_package_*.py`：
+- [x] 更新 `tools/package_windows.py`、`tools/package_macos.py`、`tools/package_server.py`、`tools/release_metadata.py` 及 `tools/test_package_*.py`：
   - 客户端包包含主程序、`starbridge-mcp`、`tailscaled`、`tailscale` 及 Tailscale 许可证；
   - 服务端包精简为纯单二进制归档（移除 `frps`）；
   - `release_metadata.py` 与 `.github/workflows/release.yml` 收敛为 3 个发布产物：`client-windows-x86_64.zip`、`client-darwin-arm64.zip`、`server-linux-arm64.tar.gz`。
-- [ ] 更新 `README.md` 与 `docs/architecture.md`，运行 `cargo test --workspace` 与 `python -m unittest discover -s tools -p "test_package*.py" -v` 全绿通过。
+- [x] 更新 `README.md` 与 `docs/architecture.md`，运行 `cargo test --workspace` 与 `python -m unittest discover -s tools -p "test_package*.py" -v` 全绿通过。
