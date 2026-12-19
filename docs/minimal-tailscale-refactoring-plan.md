@@ -316,10 +316,10 @@ Headscale 要求 `user.name` 与节点 MagicDNS 标签符合 **RFC 1123 DNS Labe
 - [x] 重写 `protocol/src/lib.rs`，定义精简 DTO 并补齐序列化单测；全仓检索确保无任何私有域名硬编码。
 
 ### Phase 2：实现极简 `starbridge-server` 与 Headscale 网关
-- [ ] 新增 `server/src/headscale.rs`：封装 Headscale 用户查询/创建（`u-<slug>-<hash8>` + 兼容解析 `uint64` `user.id`）、10 分钟单次 Pre-Auth Key 签发、按账号归属校验并删除离线节点。
-- [ ] 重写 `server/src/lib.rs` 与 `server/src/main.rs`：实现 Argon2id 账号注册/登录/登出、`tailscale/bootstrap`、`devices/profiles` 读写与离线设备删除、`server-state.json` 原子持久化。
-- [ ] 新增 `deploy/headscale/policy.hujson`（`autogroup:self` + `ip: ["tcp:22"]`）。
-- [ ] 编写基于本地 Mock Headscale Axum 服务的完整服务端集成测试（覆盖注册开关、中文用户名映射、Pre-Auth Key 申请、设备重命名唯一性校验、离线节点移除）。
+- [x] 新增 `server/src/headscale.rs`：封装 Headscale 用户查询/创建（`u-<slug>-<hash8>` + 兼容解析 `uint64` `user.id`）、10 分钟单次 Pre-Auth Key 签发、按账号归属校验并删除离线节点。
+- [x] 重写 `server/src/lib.rs` 与 `server/src/main.rs`：实现 Argon2id 账号注册/登录/登出、`tailscale/bootstrap`、`devices/profiles` 读写与离线设备删除、`server-state.json` 原子持久化。
+- [x] 新增 `deploy/headscale/policy.hujson`（`autogroup:self` + `ip: ["tcp:22"]`）。
+- [x] 编写基于本地 Mock Headscale Axum 服务的完整服务端集成测试（覆盖注册开关、中文用户名映射、Pre-Auth Key 申请、设备重命名唯一性校验、离线节点移除）。
 
 ### Phase 3：`tailscaled` 运行时获取脚本与客户端守护引擎
 - [ ] 改造 `vendor/manifest.toml`（锁定官方 Windows AMD64 `.msi` URL + SHA-256）、`vendor/manifest.darwin-arm64.toml`（锁定官方 GitHub Release 源码 `.tar.gz` + SHA-256）与 `tools/fetch_runtime.py`（Windows 静态解包 MSI 并校验 Tailscale Inc. 官方 Authenticode 数字签名；macOS 执行 Go 编译）。
