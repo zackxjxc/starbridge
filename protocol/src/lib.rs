@@ -74,6 +74,10 @@ pub struct DeviceProfile {
     pub ssh_user: String,
     #[serde(default)]
     pub ssh_public_key: String,
+    #[serde(default)]
+    pub default_shell: String,
+    #[serde(default)]
+    pub arch: String,
     pub updated_at: u64,
 }
 
@@ -85,6 +89,10 @@ pub struct TailscaleBootstrapRequest {
     pub ssh_user: String,
     #[serde(default)]
     pub ssh_public_key: String,
+    #[serde(default)]
+    pub default_shell: String,
+    #[serde(default)]
+    pub arch: String,
     pub request_pre_auth_key: bool,
 }
 
@@ -145,6 +153,8 @@ mod tests {
                 direct_only: true,
                 ssh_user: "zack".into(),
                 ssh_public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey starbridge".into(),
+                default_shell: "powershell".into(),
+                arch: "x86_64".into(),
                 updated_at: 1_800_000_000,
             },
         );

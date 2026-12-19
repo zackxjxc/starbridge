@@ -601,6 +601,8 @@ impl ClientApp {
             raw_hostname: identity::raw_hostname(),
             ssh_user: starbridge_protocol::EMBEDDED_SSH_USER.to_string(),
             ssh_public_key: client_pubkey,
+            default_shell: identity::current_default_shell(),
+            arch: identity::current_arch(),
             request_pre_auth_key,
         };
         let resp = self

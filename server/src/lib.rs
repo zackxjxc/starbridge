@@ -517,6 +517,15 @@ async fn tailscale_bootstrap(
             return Err(ApiError::bad_request("无效的 Ed25519 SSH 公钥格式"));
         }
 
+        let default_shell = req.default_shell.trim();
+        if default_shell.chars().count() > 32 || default_shell.chars().any(char::is_control) {
+            return Err(ApiError::bad_request("无效的默认 Shell 标识"));
+        }
+        let arch = req.arch.trim();
+        if arch.chars().count() > 32 || arch.chars().any(char::is_control) {
+            return Err(ApiError::bad_request("无效的系统架构标识"));
+        }
+
         if let Some(existing) = account.device_profiles.get_mut(peer_name) {
             let mut changed = false;
             if existing.ssh_user.is_empty() && !ssh_user.is_empty() {
@@ -525,6 +534,14 @@ async fn tailscale_bootstrap(
             }
             if !ssh_public_key.is_empty() && existing.ssh_public_key != ssh_public_key {
                 existing.ssh_public_key = ssh_public_key.to_string();
+                changed = true;
+            }
+            if !default_shell.is_empty() && existing.default_shell != default_shell {
+                existing.default_shell = default_shell.to_string();
+                changed = true;
+            }
+            if !arch.is_empty() && existing.arch != arch {
+                existing.arch = arch.to_string();
                 changed = true;
             }
             if changed {
@@ -542,6 +559,8 @@ async fn tailscale_bootstrap(
                     direct_only: false,
                     ssh_user: ssh_user.to_string(),
                     ssh_public_key: ssh_public_key.to_string(),
+                    default_shell: default_shell.to_string(),
+                    arch: arch.to_string(),
                     updated_at: now_unix(),
                 },
             );
@@ -610,10 +629,16 @@ async fn update_device_profile(
             return Err(ApiError::conflict("同账号下已存在同名设备，请使用其他名称"));
         }
 
-        let preserved_pubkey = account
+        let (preserved_pubkey, preserved_shell, preserved_arch) = account
             .device_profiles
             .get(peer_name)
-            .map(|p| p.ssh_public_key.clone())
+            .map(|p| {
+                (
+                    p.ssh_public_key.clone(),
+                    p.default_shell.clone(),
+                    p.arch.clone(),
+                )
+            })
             .unwrap_or_default();
         account.device_profiles.insert(
             peer_name.to_string(),
@@ -624,6 +649,8 @@ async fn update_device_profile(
                 direct_only: req.direct_only,
                 ssh_user: ssh_user.to_string(),
                 ssh_public_key: preserved_pubkey,
+                default_shell: preserved_shell,
+                arch: preserved_arch,
                 updated_at: now_unix(),
             },
         );
@@ -1008,6 +1035,8 @@ mod tests {
                 raw_hostname: "Zack的MacBook".into(),
                 ssh_user: "zack".into(),
                 ssh_public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIWinTestKey".into(),
+                default_shell: "powershell".into(),
+                arch: "x86_64".into(),
                 request_pre_auth_key: true,
             })
             .send()
@@ -1032,6 +1061,8 @@ mod tests {
                 raw_hostname: "Zack的MacBook".into(),
                 ssh_user: "zack".into(),
                 ssh_public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMacTestKey".into(),
+                default_shell: "zsh".into(),
+                arch: "aarch64".into(),
                 request_pre_auth_key: false,
             })
             .send()
@@ -1086,6 +1117,8 @@ mod tests {
             updated.profiles["mac-3a7f08"].ssh_public_key,
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMacTestKey"
         );
+        assert_eq!(updated.profiles["mac-3a7f08"].default_shell, "zsh");
+        assert_eq!(updated.profiles["mac-3a7f08"].arch, "aarch64");
 
         // 5. Seed Headscale nodes: one online node, one offline node for `侠客喵`, and a same-named offline node owned by `bob`.
         let _ = client
@@ -1096,6 +1129,8 @@ mod tests {
                 raw_hostname: "BobMac".into(),
                 ssh_user: "bob".into(),
                 ssh_public_key: String::new(),
+                default_shell: String::new(),
+                arch: String::new(),
                 request_pre_auth_key: false,
             })
             .send()

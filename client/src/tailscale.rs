@@ -1072,6 +1072,8 @@ mod tests {
                 direct_only: true,
                 ssh_user: "zack".into(),
                 ssh_public_key: String::new(),
+                default_shell: "powershell".into(),
+                arch: "x86_64".into(),
                 updated_at: 1_800_000_000,
             },
         );

@@ -88,6 +88,35 @@ pub fn current_ssh_user() -> String {
     "root".to_string()
 }
 
+/// 返回本机内置 SSHD 执行 `exec` 时使用的默认 Shell 名称（如 `powershell`、`zsh`、`bash`、`sh`）。
+pub fn current_default_shell() -> String {
+    #[cfg(windows)]
+    {
+        "powershell".to_string()
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(shell) = std::env::var("SHELL") {
+            let trimmed = shell.trim();
+            if let Some(name) = Path::new(trimmed).file_name().and_then(|n| n.to_str()) {
+                if !name.is_empty() {
+                    return name.to_string();
+                }
+            }
+        }
+        if Path::new("/bin/zsh").is_file() {
+            "zsh".to_string()
+        } else {
+            "sh".to_string()
+        }
+    }
+}
+
+/// 返回本机 CPU 架构标识（如 `x86_64`、`aarch64`）。
+pub fn current_arch() -> String {
+    std::env::consts::ARCH.to_string()
+}
+
 pub async fn load_or_init_identity(root: &Path) -> anyhow::Result<LocalIdentity> {
     let path = root.join("identity.json");
     match tokio::fs::read(&path).await {

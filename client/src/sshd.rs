@@ -258,8 +258,20 @@ fn default_interactive_shell() -> (String, Vec<String>) {
 fn build_exec_command(cmd_line: &str) -> Command {
     #[cfg(windows)]
     {
+        // 中文 Windows 下 PowerShell 5.1 默认输出 GBK，强制切换为无 BOM UTF-8 以避免远端中文乱码。
+        let wrapped = format!(
+            "[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false); {cmd_line}"
+        );
         let mut cmd = Command::new("powershell.exe");
-        cmd.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd_line]);
+        cmd.args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &wrapped,
+        ]);
+        cmd.env("PYTHONUTF8", "1");
+        cmd.env("PYTHONIOENCODING", "utf-8");
         cmd.creation_flags(CREATE_NO_WINDOW);
         cmd
     }
@@ -986,7 +998,7 @@ mod tests {
                 "-o",
                 "ConnectTimeout=10",
                 "starbridge@127.0.0.1",
-                "echo STARBRIDGE_SSHD_OK",
+                "echo STARBRIDGE_SSHD_OK_中文UTF8正常",
             ])
             .output()
             .await
@@ -994,7 +1006,7 @@ mod tests {
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            out.status.success() && stdout.contains("STARBRIDGE_SSHD_OK"),
+            out.status.success() && stdout.contains("STARBRIDGE_SSHD_OK_中文UTF8正常"),
             "status={:?}, stdout={stdout:?}, stderr={stderr:?}",
             out.status
         );

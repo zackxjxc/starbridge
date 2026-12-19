@@ -117,7 +117,7 @@
 
   function peerModeBadge(peer) {
     if (!peer.online || peer.connection_mode === 'offline') {
-      return ['tag', t('离线')];
+      return null;
     }
     const fmt = (label) => (typeof peer.latency_ms === 'number' ? `${label} · ${peer.latency_ms} ms` : label);
     if (peer.connection_mode === 'lan_direct') {
@@ -129,7 +129,7 @@
     if (peer.connection_mode === 'relay') {
       return ['tag tag-relay', fmt(t('中转'))];
     }
-    return ['tag tag-standby', t('在线 · 待命')];
+    return null;
   }
 
   function renderHeader() {
@@ -243,16 +243,17 @@
       ? `<div class="empty-state">${esc(t('暂无其他设备，在另一台电脑登录同一账号即可互连'))}</div>`
       : s.peers.map((peer) => {
           const isEditing = ui.editingPeer === peer.peer_name;
-          const [modeCls, modeText] = peerModeBadge(peer);
+          const modeBadge = peerModeBadge(peer);
+          const presenceLabel = peer.online ? t('在线') : t('离线');
           const noteTrimmed = (peer.note || '').trim();
           return `<article class="peer-card ${peer.online ? '' : 'offline'}" data-peer-card="${esc(peer.peer_name)}">
             <div class="peer-main">
               <div class="peer-info">
                 <div class="peer-title-row">
-                  <span class="dot ${peer.online ? 'online' : ''}" aria-hidden="true"></span>
+                  <span class="dot ${peer.online ? 'online' : ''}" title="${esc(presenceLabel)}" aria-label="${esc(presenceLabel)}"></span>
                   <span class="peer-name">${esc(peer.display_name)}</span>
                   <span class="tag">${esc(osDisplay(peer.os))}</span>
-                  <span class="${modeCls}">${esc(modeText)}</span>
+                  ${modeBadge ? `<span class="${modeBadge[0]}">${esc(modeBadge[1])}</span>` : ''}
                 </div>
                 ${noteTrimmed ? `<p class="peer-note">${esc(noteTrimmed)}</p>` : ''}
               </div>
