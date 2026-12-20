@@ -397,7 +397,7 @@ pub fn run(app: ClientApp, root: PathBuf, minimized: bool) -> anyhow::Result<()>
         .title("StarBridge")
         .inner_size(DEFAULT_LOGICAL_WIDTH, DEFAULT_LOGICAL_HEIGHT)
         .min_inner_size(MIN_LOGICAL_WIDTH, MIN_LOGICAL_HEIGHT)
-        .resizable(true)
+        .resizable(false)
         .visible(!start_hidden)
         .initialization_script(format!(
             "Object.defineProperty(window, '__STARBRIDGE_TRAY__', {{ value: {tray_available} }});"
