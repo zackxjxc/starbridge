@@ -117,6 +117,69 @@ pub fn current_arch() -> String {
     std::env::consts::ARCH.to_string()
 }
 
+/// 借助开源库 `os_info` 格式化简洁易读的本机操作系统与主版本号（如 `Windows 11`、`macOS 27`、`Ubuntu 24.04`）。
+pub fn format_os_info(info: &os_info::Info) -> String {
+    use os_info::{Type, Version};
+    match info.os_type() {
+        Type::Windows => match info.version() {
+            Version::Semantic(major, minor, build) => {
+                if *major == 10 && *build >= 22000 {
+                    "Windows 11".to_string()
+                } else if *major == 10 {
+                    "Windows 10".to_string()
+                } else if *major == 6 && *minor == 1 {
+                    "Windows 7".to_string()
+                } else if *major == 6 && (*minor == 2 || *minor == 3) {
+                    "Windows 8".to_string()
+                } else if *major > 0 {
+                    format!("Windows {major}")
+                } else {
+                    "Windows".to_string()
+                }
+            }
+            Version::Custom(s) if !s.trim().is_empty() => format!("Windows {}", s.trim()),
+            _ => "Windows".to_string(),
+        },
+        Type::Macos => match info.version() {
+            Version::Semantic(major, _, _) if *major > 0 => format!("macOS {major}"),
+            Version::Custom(s) if !s.trim().is_empty() => {
+                let head = s.trim().split('.').next().unwrap_or("").trim();
+                if head.is_empty() {
+                    "macOS".to_string()
+                } else {
+                    format!("macOS {head}")
+                }
+            }
+            _ => "macOS".to_string(),
+        },
+        other => {
+            let name = other.to_string();
+            let clean_name = if name.eq_ignore_ascii_case("unknown") || name.trim().is_empty() {
+                "Linux".to_string()
+            } else {
+                name
+            };
+            match info.version() {
+                Version::Semantic(major, minor, _) if *major > 0 => {
+                    if *minor > 0 {
+                        format!("{clean_name} {major}.{minor}")
+                    } else {
+                        format!("{clean_name} {major}")
+                    }
+                }
+                Version::Custom(s) if !s.trim().is_empty() => format!("{clean_name} {}", s.trim()),
+                _ => clean_name,
+            }
+        }
+    }
+}
+
+/// 返回本机缓存的操作系统版本短名称（如 `Windows 11` / `macOS 27` / `Ubuntu 24.04`）。
+pub fn current_os_version() -> String {
+    static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHED.get_or_init(|| format_os_info(&os_info::get())).clone()
+}
+
 pub async fn load_or_init_identity(root: &Path) -> anyhow::Result<LocalIdentity> {
     let path = root.join("identity.json");
     match tokio::fs::read(&path).await {

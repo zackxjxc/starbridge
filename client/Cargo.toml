@@ -23,6 +23,7 @@ clap.workspace = true
 directories = "6"
 file-rotate = "0.9"
 fs2 = "0.4"
+os_info = "3"
 portable-pty = "0.9"
 rand.workspace = true
 reqwest.workspace = true

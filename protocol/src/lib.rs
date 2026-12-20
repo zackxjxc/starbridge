@@ -78,6 +78,10 @@ pub struct DeviceProfile {
     pub default_shell: String,
     #[serde(default)]
     pub arch: String,
+    #[serde(default)]
+    pub os_version: String,
+    #[serde(default)]
+    pub client_version: String,
     pub updated_at: u64,
 }
 
@@ -93,6 +97,10 @@ pub struct TailscaleBootstrapRequest {
     pub default_shell: String,
     #[serde(default)]
     pub arch: String,
+    #[serde(default)]
+    pub os_version: String,
+    #[serde(default)]
+    pub client_version: String,
     pub request_pre_auth_key: bool,
 }
 
@@ -155,6 +163,8 @@ mod tests {
                 ssh_public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey starbridge".into(),
                 default_shell: "powershell".into(),
                 arch: "x86_64".into(),
+                os_version: "Windows 11".into(),
+                client_version: "0.3.3".into(),
                 updated_at: 1_800_000_000,
             },
         );

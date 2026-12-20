@@ -3135,6 +3135,7 @@ dependencies = [
  "objc2",
  "objc2-foundation",
  "objc2-ui-kit",
+ "serde",
  "windows-sys 0.61.2",
 ]
 
@@ -4572,7 +4573,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "starbridge-client"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "axum",
@@ -4581,6 +4582,7 @@ dependencies = [
  "directories",
  "file-rotate",
  "fs2",
+ "os_info",
  "portable-pty",
  "rand 0.8.8",
  "reqwest 0.12.28",
@@ -4605,7 +4607,7 @@ dependencies = [
 
 [[package]]
 name = "starbridge-protocol"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -4614,7 +4616,7 @@ dependencies = [
 
 [[package]]
 name = "starbridge-server"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "argon2",

@@ -20,12 +20,20 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const RUNTIME_JSON_FILE: &str = "runtime.json";
 pub const DEVICE_PROFILES_JSON_FILE: &str = "device-profiles.json";
 pub const PING_PROBES_JSON_FILE: &str = "ping-probes.json";
+/// 待机测速结果的有效期（2 分钟），过期后自动收起标签回归干净绿点。
+pub const PING_PROBE_TTL_SECS: u64 = 120;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PeerPingProbe {
     pub mode: String,
     pub latency_ms: Option<u32>,
     pub probed_at: u64,
+}
+
+impl PeerPingProbe {
+    pub fn is_fresh(&self, now: u64) -> bool {
+        now.saturating_sub(self.probed_at) <= PING_PROBE_TTL_SECS
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1075,6 +1083,8 @@ mod tests {
                 ssh_public_key: String::new(),
                 default_shell: "powershell".into(),
                 arch: "x86_64".into(),
+                os_version: "Windows 11".into(),
+                client_version: "0.3.3".into(),
                 updated_at: 1_800_000_000,
             },
         );

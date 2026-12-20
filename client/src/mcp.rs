@@ -9,11 +9,12 @@ use crate::{
         run_tailscale_ping_until_direct,
     },
 };
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use starbridge_protocol::DeviceProfile;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     net::Ipv4Addr,
     path::{Path, PathBuf},
     pin::Pin,
@@ -41,9 +42,13 @@ pub struct McpSelfDevice {
     pub note: String,
     pub peer_id: String,
     pub os: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub os_version: String,
     pub default_shell: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub arch: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub client_version: String,
     pub online: bool,
     pub direct_only: bool,
 }
@@ -54,9 +59,13 @@ pub struct McpPeerDevice {
     pub note: String,
     pub peer_id: String,
     pub os: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub os_version: String,
     pub default_shell: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub arch: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub client_version: String,
     pub online: bool,
     pub connection_mode: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -440,6 +449,10 @@ pub fn build_device_list_with_probes(
         note: self_prof.map(|p| p.note.clone()).unwrap_or_default(),
         peer_id: self_peer_id.clone(),
         os: self_os.clone(),
+        os_version: self_prof
+            .map(|p| p.os_version.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(identity::current_os_version),
         default_shell: self_prof
             .map(|p| p.default_shell.trim().to_string())
             .filter(|s| !s.is_empty())
@@ -448,6 +461,10 @@ pub fn build_device_list_with_probes(
             .map(|p| p.arch.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(identity::current_arch),
+        client_version: self_prof
+            .map(|p| p.client_version.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string()),
         online: status
             .self_node
             .as_ref()
@@ -456,7 +473,7 @@ pub fn build_device_list_with_probes(
         direct_only: self_prof.is_some_and(|p| p.direct_only),
     };
 
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     let mut peers = Vec::new();
 
     for node in &status.peers {
@@ -471,8 +488,14 @@ pub fn build_device_list_with_probes(
             note: prof.map(|p| p.note.clone()).unwrap_or_default(),
             peer_id: node.peer_name.clone(),
             os: node.os.clone(),
+            os_version: prof
+                .map(|p| p.os_version.trim().to_string())
+                .unwrap_or_default(),
             default_shell: infer_default_shell(prof, &node.os),
             arch: prof.map(|p| p.arch.trim().to_string()).unwrap_or_default(),
+            client_version: prof
+                .map(|p| p.client_version.trim().to_string())
+                .unwrap_or_default(),
             online: node.online,
             connection_mode: node.resolve_connection_mode(probe).to_string(),
             latency_ms: if node.online {
@@ -497,8 +520,10 @@ pub fn build_device_list_with_probes(
             note: prof.note.clone(),
             peer_id: peer_id.clone(),
             os: "unknown".into(),
+            os_version: prof.os_version.trim().to_string(),
             default_shell: infer_default_shell(Some(prof), "unknown"),
             arch: prof.arch.trim().to_string(),
+            client_version: prof.client_version.trim().to_string(),
             online: false,
             connection_mode: "offline".into(),
             latency_ms: None,
@@ -567,6 +592,90 @@ impl AsyncWrite for StdioBridge {
     }
 }
 
+pub const ACTIVE_SESSIONS_DIR: &str = "active-sessions";
+
+/// 活跃 SSH/SFTP 会话文件锁守卫：只要 `proxy` 进程存活且连接未断开即独占持锁，
+/// 进程正常退出或崩溃被强杀时操作系统内核会自动释放锁，彻底杜绝幽灵状态。
+pub struct ActiveSessionGuard {
+    file: std::fs::File,
+    path: PathBuf,
+}
+
+impl Drop for ActiveSessionGuard {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+pub fn acquire_active_session_lock(data_root: &Path, peer_name: &str) -> Option<ActiveSessionGuard> {
+    let dir = data_root.join(ACTIVE_SESSIONS_DIR);
+    std::fs::create_dir_all(&dir).ok()?;
+    let safe_peer: String = peer_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
+    if safe_peer.is_empty() {
+        return None;
+    }
+    let path = dir.join(format!(
+        "{safe_peer}.{}.{}.lock",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .read(true)
+        .open(&path)
+        .ok()?;
+    if file.try_lock_exclusive().is_err() {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    Some(ActiveSessionGuard { file, path })
+}
+
+/// 扫描当前仍被 `proxy` 进程独占持锁的活跃 SSH/SFTP 对端节点集合，顺手清理已退出的残留锁文件。
+pub fn list_active_session_peers(data_root: &Path) -> HashSet<String> {
+    let mut active = HashSet::new();
+    let dir = data_root.join(ACTIVE_SESSIONS_DIR);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return active;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("lock") {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(peer_name) = fname.split('.').next().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        match std::fs::OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(file) => match file.try_lock_exclusive() {
+                Ok(()) => {
+                    // 能锁上说明持有进程已结束，释放并顺手清理残留空文件。
+                    let _ = file.unlock();
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                }
+                Err(_) => {
+                    active.insert(peer_name.to_string());
+                }
+            },
+            Err(_) => {
+                // Windows 下文件被其他进程独占锁定时打开/锁定也会返回错误，视作活跃会话。
+                active.insert(peer_name.to_string());
+            }
+        }
+    }
+    active
+}
+
 /// Execute `starbridge-mcp proxy <host> <port>`.
 pub async fn run_proxy(data_root: &Path, host: &str, port: u16) -> anyhow::Result<()> {
     let runtime = read_runtime_info(data_root).await?;
@@ -617,6 +726,7 @@ pub async fn run_proxy(data_root: &Path, host: &str, port: u16) -> anyhow::Resul
     }
 
     let mut tcp = connect_via_socks5_ipv4(&runtime.socks5_addr, target_ip, port).await?;
+    let _active_session_guard = acquire_active_session_lock(data_root, &peer.peer_name);
 
     let mut stdio = StdioBridge {
         stdin: tokio::io::stdin(),
@@ -1526,6 +1636,8 @@ mod tests {
                 ssh_public_key: String::new(),
                 default_shell: "zsh".into(),
                 arch: "aarch64".into(),
+                os_version: "macOS 27".into(),
+                client_version: "0.3.3".into(),
                 updated_at: 1,
             },
         );
@@ -1540,6 +1652,8 @@ mod tests {
                 ssh_public_key: String::new(),
                 default_shell: "powershell".into(),
                 arch: "x86_64".into(),
+                os_version: "Windows 11".into(),
+                client_version: "0.3.3".into(),
                 updated_at: 2,
             },
         );
@@ -1601,10 +1715,14 @@ mod tests {
         assert_eq!(list.self_device.name, "家里Mac");
         assert_eq!(list.self_device.default_shell, "zsh");
         assert_eq!(list.self_device.arch, "aarch64");
+        assert_eq!(list.self_device.os_version, "macOS 27");
+        assert_eq!(list.self_device.client_version, "0.3.3");
         assert_eq!(list.peers[0].name, "侠客喵");
         assert_eq!(list.peers[0].note, "公司内网开发机");
         assert_eq!(list.peers[0].default_shell, "powershell");
         assert_eq!(list.peers[0].arch, "x86_64");
+        assert_eq!(list.peers[0].os_version, "Windows 11");
+        assert_eq!(list.peers[0].client_version, "0.3.3");
         assert_eq!(list.peers[0].connection_mode, "lan_direct");
         assert_eq!(list.peers[0].latency_ms, Some(1));
 
@@ -1683,6 +1801,30 @@ mod tests {
         assert_eq!(dn[0], "-r");
         assert_eq!(dn[dn.len() - 2], "starbridge@mac-dev:/tmp/dist");
         assert_eq!(dn[dn.len() - 1], r"D:\out");
+    }
+
+    #[test]
+    fn active_session_lock_tracks_live_and_cleans_stale_files() {
+        let root = std::env::temp_dir().join(format!("starbridge-sess-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        assert!(list_active_session_peers(&root).is_empty());
+
+        let guard = acquire_active_session_lock(&root, "didi-mac").expect("lock acquired");
+        let active = list_active_session_peers(&root);
+        assert!(active.contains("didi-mac"));
+
+        drop(guard);
+        assert!(list_active_session_peers(&root).is_empty());
+
+        // 模拟异常崩溃遗留的未上锁空文件，应被自动清理且不视作活跃。
+        let stale = root.join(ACTIVE_SESSIONS_DIR).join("ghost-pc.99999.dead.lock");
+        std::fs::create_dir_all(stale.parent().unwrap()).unwrap();
+        std::fs::write(&stale, b"").unwrap();
+        assert!(list_active_session_peers(&root).is_empty());
+        assert!(!stale.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

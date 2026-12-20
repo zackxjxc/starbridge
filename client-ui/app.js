@@ -25,6 +25,7 @@
     editingPeer: null,
     editDraft: { display_name: '', note: '', ssh_user: '', direct_only: false },
     menuOpen: false,
+    settingsOpen: false,
   };
 
   let toastTimer = null;
@@ -100,7 +101,9 @@
     callBackend('client_set_desktop_locale', { locale: i18n.locale() }).catch(() => {});
   }
 
-  function osDisplay(raw) {
+  function osDisplay(raw, osVersion) {
+    const ver = String(osVersion || '').trim();
+    if (ver) return ver;
     const lower = String(raw || '').toLowerCase();
     if (lower.includes('win')) return 'Windows';
     if (lower.includes('mac') || lower.includes('darwin')) return 'macOS';
@@ -119,18 +122,27 @@
     if (!peer.online || peer.connection_mode === 'offline') {
       return null;
     }
+    const fmt = (label) => (typeof peer.latency_ms === 'number' ? `${label} · ${peer.latency_ms} ms` : label);
+    if (peer.active_session) {
+      if (peer.connection_mode === 'lan_direct') {
+        return ['tag tag-active', fmt(t('已连接 · 内网直连'))];
+      }
+      if (peer.connection_mode === 'wan_direct' || peer.connection_mode === 'direct') {
+        return ['tag tag-active', fmt(t('已连接 · 公网直连'))];
+      }
+      return ['tag tag-active', fmt(t('已连接 · 中转'))];
+    }
     if (peer.connection_mode === 'connecting') {
       return ['tag tag-connecting', t('连接中…')];
     }
-    const fmt = (label) => (typeof peer.latency_ms === 'number' ? `${label} · ${peer.latency_ms} ms` : label);
     if (peer.connection_mode === 'lan_direct') {
-      return ['tag tag-lan', fmt(t('内网直连'))];
+      return ['tag tag-lan', fmt(t('可内网直连'))];
     }
     if (peer.connection_mode === 'wan_direct' || peer.connection_mode === 'direct') {
-      return ['tag tag-wan', fmt(t('公网直连'))];
+      return ['tag tag-wan', fmt(t('可公网直连'))];
     }
     if (peer.connection_mode === 'relay') {
-      return ['tag tag-relay', fmt(t('中转'))];
+      return ['tag tag-relay', fmt(t('仅中转'))];
     }
     if (peer.connection_mode === 'unreachable') {
       return ['tag tag-unreachable', t('暂不可达')];
@@ -141,18 +153,23 @@
   function renderHeader() {
     const closeLabel = hasTray ? t('关闭到托盘') : t('关闭');
     const langLabel = i18n.locale() === 'en' ? 'EN / 中' : '中 / EN';
+    const loggedIn = Boolean(ui.state && ui.state.logged_in);
+    const username = (ui.state && ui.state.username) ? ui.state.username : '';
     const winControls = isFrameless
       ? `<div class="window-controls">
            <button type="button" class="window-button" data-action="window-minimize" title="${esc(t('最小化'))}" aria-label="${esc(t('最小化'))}">&#8211;</button>
            <button type="button" class="window-button window-close" data-action="window-close" title="${esc(closeLabel)}" aria-label="${esc(closeLabel)}">&#10005;</button>
          </div>`
       : '';
+    const rightMeta = loggedIn
+      ? (username ? `<span class="header-user" title="${esc(t('当前登录账号'))}">${esc(username)}</span>` : '')
+      : `<button type="button" id="language-trigger" class="language-trigger" aria-haspopup="menu" aria-expanded="${ui.menuOpen ? 'true' : 'false'}">${esc(langLabel)}</button>`;
     return `<header class="app-header" data-drag-region="true">
       <span class="brand-mark" aria-hidden="true"></span>
       <span class="brand-title">StarBridge</span>
       <span class="app-version">${ui.version ? 'v' + esc(ui.version) : ''}</span>
       <div class="header-right">
-        <button type="button" id="language-trigger" class="language-trigger" aria-haspopup="menu" aria-expanded="${ui.menuOpen ? 'true' : 'false'}">${esc(langLabel)}</button>
+        ${rightMeta}
         ${winControls}
       </div>
     </header>`;
@@ -252,13 +269,20 @@
           const modeBadge = peerModeBadge(peer);
           const presenceLabel = peer.online ? t('在线') : t('离线');
           const noteTrimmed = (peer.note || '').trim();
-          return `<article class="peer-card ${peer.online ? '' : 'offline'}" data-peer-card="${esc(peer.peer_name)}">
+          const osLabel = osDisplay(peer.os, peer.os_version);
+          const osTitle = peer.client_version ? `StarBridge v${peer.client_version}` : osLabel;
+          const cardCls = [
+            'peer-card',
+            peer.online ? '' : 'offline',
+            peer.online && peer.active_session ? 'active-session' : '',
+          ].filter(Boolean).join(' ');
+          return `<article class="${cardCls}" data-peer-card="${esc(peer.peer_name)}">
             <div class="peer-main">
               <div class="peer-info">
                 <div class="peer-title-row">
                   <span class="dot ${peer.online ? 'online' : ''}" title="${esc(presenceLabel)}" aria-label="${esc(presenceLabel)}"></span>
                   <span class="peer-name">${esc(peer.display_name)}</span>
-                  <span class="tag">${esc(osDisplay(peer.os))}</span>
+                  <span class="tag" title="${esc(osTitle)}">${esc(osLabel)}</span>
                   ${modeBadge ? `<span class="${modeBadge[0]}">${esc(modeBadge[1])}</span>` : ''}
                 </div>
                 ${noteTrimmed ? `<p class="peer-note">${esc(noteTrimmed)}</p>` : ''}
@@ -281,23 +305,48 @@
           </article>`;
         }).join('');
 
+    const curLocale = i18n.locale();
+    const serverTip = s.server_url ? `${t('服务器地址')}: ${s.server_url}` : t('复制服务器地址');
+    const settingsMenuHtml = ui.settingsOpen
+      ? `<div class="gear-menu" id="settings-menu" role="menu">
+          <label class="gear-item">
+            <span>${esc(t('开机自启'))}</span>
+            <input id="autostart-toggle" type="checkbox" data-action="toggle-autostart" ${ui.autostart ? 'checked' : ''}>
+          </label>
+          <div class="gear-item gear-item-static">
+            <span>${esc(t('语言'))}</span>
+            <span class="gear-lang-pills">
+              <button type="button" class="lang-pill ${curLocale === 'zh-CN' ? 'active' : ''}" data-language="zh-CN">中</button>
+              <button type="button" class="lang-pill ${curLocale === 'en' ? 'active' : ''}" data-language="en">EN</button>
+            </span>
+          </div>
+          <div class="gear-sep"></div>
+          <button type="button" class="gear-item" data-action="copy-server" title="${esc(serverTip)}">
+            <span>${esc(t('复制服务器地址'))}</span>
+            <span class="gear-item-sub">URL</span>
+          </button>
+          <button type="button" class="gear-item" data-action="open-logs">
+            <span>${esc(t('查看日志'))}</span>
+          </button>
+          <div class="gear-sep"></div>
+          <button type="button" class="gear-item danger" data-action="logout">
+            <span>${esc(t('退出登录'))}</span>
+          </button>
+        </div>`
+      : '';
+
     return `<main class="main-page">
       <section class="self-bar">
         <div class="self-top">
           <div class="self-identity">
             <button type="button" class="self-name-btn" data-action="edit-self" title="${esc(t('编辑本机信息'))}">${esc(selfDev.display_name)} &#9998;</button>
-            <span class="account-pill">@${esc(s.username || '')}</span>
           </div>
-          <span class="badge ${badgeCls}">${esc(badgeLabel)}</span>
-        </div>
-        <div class="self-controls">
-          <label class="toggle-label">
-            <input id="autostart-toggle" type="checkbox" data-action="toggle-autostart" ${ui.autostart ? 'checked' : ''}>
-            <span>${esc(t('开机自启'))}</span>
-          </label>
           <div class="self-actions">
             <button type="button" class="btn btn-sm" data-action="ping-peers" ${(!hasOnlinePeers || ui.pinging) ? 'disabled' : ''}>${esc(ui.pinging ? t('测速中…') : t('测速刷新'))}</button>
-            <button type="button" class="btn btn-sm" data-action="logout">${esc(t('退出登录'))}</button>
+            <div class="gear-wrap">
+              <button type="button" class="btn btn-sm btn-settings ${ui.settingsOpen ? 'open' : ''}" data-action="toggle-settings" aria-haspopup="menu" aria-expanded="${ui.settingsOpen ? 'true' : 'false'}" title="${esc(t('设置'))}"><span>&#9881;</span><span>${esc(t('设置'))}</span></button>
+              ${settingsMenuHtml}
+            </div>
           </div>
         </div>
         ${editingSelf ? renderInlineEditor(selfDev.peer_name, false) : ''}
@@ -306,9 +355,8 @@
       ${errText ? `<div class="alert" role="alert" style="margin:8px 14px 0">${esc(errText)}</div>` : ''}
       <section class="device-list">${peersHtml}</section>
       <footer class="bottom-bar">
-        <span class="bottom-hint">${esc(t('供本机 AI 直连远端 SSH'))}</span>
+        <span class="badge ${badgeCls}">${esc(badgeLabel)}</span>
         <div class="bottom-actions">
-          <button type="button" class="btn btn-sm" data-action="open-logs">${esc(t('查看日志'))}</button>
           <button type="button" class="btn btn-sm" data-action="copy-mcp">${esc(t('复制 MCP 配置'))}</button>
         </div>
       </footer>
@@ -474,6 +522,10 @@
       ui.menuOpen = false;
       render();
     }
+    if (ui.settingsOpen && !ev.target.closest('.gear-wrap')) {
+      ui.settingsOpen = false;
+      render();
+    }
 
     const actionEl = ev.target.closest('[data-action]');
     if (!actionEl) return;
@@ -483,11 +535,26 @@
       callBackend('client_window_action', { action: 'minimize' }).catch(() => {});
     } else if (action === 'window-close') {
       callBackend('client_window_action', { action: 'close' }).catch(() => {});
+    } else if (action === 'toggle-settings') {
+      ui.settingsOpen = !ui.settingsOpen;
+      render();
+    } else if (action === 'copy-server') {
+      ui.settingsOpen = false;
+      render();
+      try {
+        const url = (ui.state && ui.state.server_url) ? ui.state.server_url : '';
+        if (!url) throw new Error('empty server url');
+        await writeClipboard(url);
+        showToast(t('已复制服务器地址'));
+      } catch {
+        showToast(t('复制失败，请检查剪贴板权限'));
+      }
     } else if (action === 'auth-switch') {
       ui.authMode = ui.authMode === 'login' ? 'register' : 'login';
       ui.errorSource = '';
       render();
     } else if (action === 'logout') {
+      ui.settingsOpen = false;
       ui.busy = true;
       render();
       try {
@@ -562,6 +629,8 @@
         render();
       }
     } else if (action === 'open-logs') {
+      ui.settingsOpen = false;
+      render();
       try {
         await callBackend('client_open_logs_dir');
         showToast(t('已打开日志目录'));
@@ -581,8 +650,9 @@
   });
 
   document.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape' && ui.menuOpen) {
+    if (ev.key === 'Escape' && (ui.menuOpen || ui.settingsOpen)) {
       ui.menuOpen = false;
+      ui.settingsOpen = false;
       render();
       return;
     }

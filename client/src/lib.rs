@@ -60,6 +60,8 @@ pub struct SelfDeviceView {
     pub direct_only: bool,
     pub ssh_user: String,
     pub os: String,
+    pub os_version: String,
+    pub client_version: String,
     pub online: bool,
 }
 
@@ -69,7 +71,10 @@ pub struct PeerDeviceView {
     pub display_name: String,
     pub note: String,
     pub os: String,
+    pub os_version: String,
+    pub client_version: String,
     pub online: bool,
+    pub active_session: bool,
     pub connection_mode: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latency_ms: Option<u32>,
@@ -126,7 +131,6 @@ pub struct ClientApp {
     wakeup: Arc<Notify>,
     shutting_down: Arc<AtomicBool>,
     tasks_started: Arc<AtomicBool>,
-    window_visible: Arc<AtomicBool>,
 }
 
 #[derive(Debug)]
@@ -261,7 +265,9 @@ impl ClientApp {
             }
         }
         let profiles = tailscale::read_cached_profiles(&root).await.unwrap_or_default();
-        let ping_probes = tailscale::read_ping_probes(&root).await;
+        // 客户端重启后清空上次残留的测速缓存，不展示过期旧延迟。
+        let ping_probes = HashMap::new();
+        let _ = tailscale::write_ping_probes(&root, &ping_probes).await;
         let network_state = if session.is_some() {
             "connecting".to_string()
         } else {
@@ -301,13 +307,7 @@ impl ClientApp {
             wakeup: Arc::new(Notify::new()),
             shutting_down: Arc::new(AtomicBool::new(false)),
             tasks_started: Arc::new(AtomicBool::new(false)),
-            window_visible: Arc::new(AtomicBool::new(false)),
         })
-    }
-
-    /// 标记桌面主窗口当前是否可见；仅当可见时，才允许在新设备上线时自动补发 1 个单包探测。
-    pub fn set_window_visible(&self, visible: bool) {
-        self.window_visible.store(visible, Ordering::Release);
     }
 
     pub fn start_background_tasks(&self) {
@@ -477,37 +477,17 @@ impl ClientApp {
             }
         }
 
-        let newly_online: Vec<(String, std::net::Ipv4Addr)> = {
+        {
             let mut guard = self.inner.write().await;
             if guard.session.is_none() {
                 return;
             }
-            let prev_online: HashSet<String> = guard
-                .live_status
-                .as_ref()
-                .map(|s| {
-                    s.peers
-                        .iter()
-                        .filter(|p| p.online)
-                        .map(|p| p.peer_name.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            let mut fresh = Vec::new();
             for peer in &status.peers {
-                if peer.online {
-                    if !prev_online.contains(&peer.peer_name) {
-                        if let Some(ip) = peer.ipv4 {
-                            fresh.push((peer.peer_name.clone(), ip));
-                        }
-                    }
-                } else {
+                if !peer.online {
                     // 设备离线后清除旧探测缓存，避免下次上线短暂残留过期状态。
                     guard.ping_probes.remove(&peer.peer_name);
                 }
             }
-
             if status.backend_state == "Running" {
                 guard.network_state = "connected".into();
                 guard.last_error = None;
@@ -515,14 +495,6 @@ impl ClientApp {
                 guard.network_state = "connecting".into();
             }
             guard.live_status = Some(status);
-            fresh
-        };
-
-        if !newly_online.is_empty() && self.window_visible.load(Ordering::Acquire) {
-            let app = self.clone();
-            tokio::spawn(async move {
-                let _ = app.probe_targets(newly_online).await;
-            });
         }
     }
 
@@ -648,6 +620,8 @@ impl ClientApp {
             ssh_public_key: client_pubkey,
             default_shell: identity::current_default_shell(),
             arch: identity::current_arch(),
+            os_version: identity::current_os_version(),
+            client_version: env!("CARGO_PKG_VERSION").to_string(),
             request_pre_auth_key,
         };
         let resp = self
@@ -741,8 +715,13 @@ impl ClientApp {
                 .and_then(|s| s.self_node.as_ref())
                 .map(|n| n.os.clone())
                 .unwrap_or_else(|| tailscale::normalize_os_label(std::env::consts::OS)),
+            os_version: identity::current_os_version(),
+            client_version: env!("CARGO_PKG_VERSION").to_string(),
             online: guard.network_state == "connected",
         };
+
+        let now = starbridge_protocol::now_unix();
+        let active_sessions = mcp::list_active_session_peers(&self.root);
 
         let mut seen = HashSet::new();
         let mut peers = Vec::new();
@@ -750,13 +729,30 @@ impl ClientApp {
             for node in &live.peers {
                 seen.insert(node.peer_name.clone());
                 let prof = guard.profiles.get(&node.peer_name);
-                let probe = guard.ping_probes.get(&node.peer_name);
-                let connection_mode = if node.online && guard.probing_peers.contains(&node.peer_name)
-                {
+                let fresh_probe = guard
+                    .ping_probes
+                    .get(&node.peer_name)
+                    .filter(|p| p.is_fresh(now));
+                let is_active = node.online && active_sessions.contains(&node.peer_name);
+                let is_probing = node.online && guard.probing_peers.contains(&node.peer_name);
+
+                let connection_mode = if !node.online {
+                    "offline".to_string()
+                } else if is_active {
+                    let resolved = node.resolve_connection_mode(fresh_probe);
+                    match resolved {
+                        "lan_direct" | "wan_direct" | "relay" => resolved.to_string(),
+                        _ => "relay".to_string(),
+                    }
+                } else if is_probing {
                     "connecting".to_string()
+                } else if let Some(probe) = fresh_probe {
+                    probe.mode.clone()
                 } else {
-                    node.resolve_connection_mode(probe).to_string()
+                    // 超过 2 分钟有效期且无活跃会话时收起待机标签，回归干净绿点。
+                    "standby".to_string()
                 };
+
                 peers.push(PeerDeviceView {
                     peer_name: node.peer_name.clone(),
                     display_name: prof
@@ -765,10 +761,17 @@ impl ClientApp {
                         .unwrap_or_else(|| node.peer_name.clone()),
                     note: prof.map(|p| p.note.clone()).unwrap_or_default(),
                     os: node.os.clone(),
+                    os_version: prof
+                        .map(|p| p.os_version.trim().to_string())
+                        .unwrap_or_default(),
+                    client_version: prof
+                        .map(|p| p.client_version.trim().to_string())
+                        .unwrap_or_default(),
                     online: node.online,
+                    active_session: is_active,
                     connection_mode,
-                    latency_ms: if node.online && !guard.probing_peers.contains(&node.peer_name) {
-                        probe.and_then(|p| p.latency_ms)
+                    latency_ms: if node.online && !is_probing {
+                        fresh_probe.and_then(|p| p.latency_ms)
                     } else {
                         None
                     },
@@ -794,7 +797,10 @@ impl ClientApp {
                 },
                 note: prof.note.clone(),
                 os: "unknown".into(),
+                os_version: prof.os_version.trim().to_string(),
+                client_version: prof.client_version.trim().to_string(),
                 online: false,
+                active_session: false,
                 connection_mode: "offline".into(),
                 latency_ms: None,
                 direct_only: prof.direct_only,

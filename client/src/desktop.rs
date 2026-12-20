@@ -93,9 +93,6 @@ fn ensure_valid_window_size(window: &tauri::WebviewWindow, scale_override: Optio
 }
 
 fn hide_main_to_tray(handle: &tauri::AppHandle) -> tauri::Result<()> {
-    if let Some(app) = handle.try_state::<ClientApp>() {
-        app.set_window_visible(false);
-    }
     if let Some(window) = handle.get_webview_window("main") {
         window.hide()?;
     }
@@ -123,9 +120,6 @@ fn restore_main(handle: &tauri::AppHandle) -> tauri::Result<()> {
         window.show()?;
         window.unminimize()?;
         window.set_focus()?;
-    }
-    if let Some(app) = handle.try_state::<ClientApp>() {
-        app.set_window_visible(true);
     }
     trigger_on_demand_ping(handle);
     Ok(())
@@ -434,9 +428,6 @@ pub fn run(app: ClientApp, root: PathBuf, minimized: bool) -> anyhow::Result<()>
 
     window.build()?;
     if !start_hidden {
-        if let Some(app) = desktop.handle().try_state::<ClientApp>() {
-            app.set_window_visible(true);
-        }
         trigger_on_demand_ping(desktop.handle());
     }
 

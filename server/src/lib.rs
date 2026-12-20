@@ -525,6 +525,14 @@ async fn tailscale_bootstrap(
         if arch.chars().count() > 32 || arch.chars().any(char::is_control) {
             return Err(ApiError::bad_request("无效的系统架构标识"));
         }
+        let os_version = req.os_version.trim();
+        if os_version.chars().count() > 64 || os_version.chars().any(char::is_control) {
+            return Err(ApiError::bad_request("无效的系统版本标识"));
+        }
+        let client_version = req.client_version.trim();
+        if client_version.chars().count() > 32 || client_version.chars().any(char::is_control) {
+            return Err(ApiError::bad_request("无效的客户端版本号"));
+        }
 
         if let Some(existing) = account.device_profiles.get_mut(peer_name) {
             let mut changed = false;
@@ -544,6 +552,14 @@ async fn tailscale_bootstrap(
                 existing.arch = arch.to_string();
                 changed = true;
             }
+            if !os_version.is_empty() && existing.os_version != os_version {
+                existing.os_version = os_version.to_string();
+                changed = true;
+            }
+            if !client_version.is_empty() && existing.client_version != client_version {
+                existing.client_version = client_version.to_string();
+                changed = true;
+            }
             if changed {
                 existing.updated_at = now_unix();
             }
@@ -561,6 +577,8 @@ async fn tailscale_bootstrap(
                     ssh_public_key: ssh_public_key.to_string(),
                     default_shell: default_shell.to_string(),
                     arch: arch.to_string(),
+                    os_version: os_version.to_string(),
+                    client_version: client_version.to_string(),
                     updated_at: now_unix(),
                 },
             );
@@ -629,7 +647,13 @@ async fn update_device_profile(
             return Err(ApiError::conflict("同账号下已存在同名设备，请使用其他名称"));
         }
 
-        let (preserved_pubkey, preserved_shell, preserved_arch) = account
+        let (
+            preserved_pubkey,
+            preserved_shell,
+            preserved_arch,
+            preserved_os_ver,
+            preserved_client_ver,
+        ) = account
             .device_profiles
             .get(peer_name)
             .map(|p| {
@@ -637,6 +661,8 @@ async fn update_device_profile(
                     p.ssh_public_key.clone(),
                     p.default_shell.clone(),
                     p.arch.clone(),
+                    p.os_version.clone(),
+                    p.client_version.clone(),
                 )
             })
             .unwrap_or_default();
@@ -651,6 +677,8 @@ async fn update_device_profile(
                 ssh_public_key: preserved_pubkey,
                 default_shell: preserved_shell,
                 arch: preserved_arch,
+                os_version: preserved_os_ver,
+                client_version: preserved_client_ver,
                 updated_at: now_unix(),
             },
         );
@@ -1037,6 +1065,8 @@ mod tests {
                 ssh_public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIWinTestKey".into(),
                 default_shell: "powershell".into(),
                 arch: "x86_64".into(),
+                os_version: "Windows 11".into(),
+                client_version: "0.3.3".into(),
                 request_pre_auth_key: true,
             })
             .send()
@@ -1063,6 +1093,8 @@ mod tests {
                 ssh_public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMacTestKey".into(),
                 default_shell: "zsh".into(),
                 arch: "aarch64".into(),
+                os_version: "macOS 27".into(),
+                client_version: "0.3.3".into(),
                 request_pre_auth_key: false,
             })
             .send()
@@ -1119,6 +1151,8 @@ mod tests {
         );
         assert_eq!(updated.profiles["mac-3a7f08"].default_shell, "zsh");
         assert_eq!(updated.profiles["mac-3a7f08"].arch, "aarch64");
+        assert_eq!(updated.profiles["mac-3a7f08"].os_version, "macOS 27");
+        assert_eq!(updated.profiles["mac-3a7f08"].client_version, "0.3.3");
 
         // 5. Seed Headscale nodes: one online node, one offline node for `侠客喵`, and a same-named offline node owned by `bob`.
         let _ = client
@@ -1131,6 +1165,8 @@ mod tests {
                 ssh_public_key: String::new(),
                 default_shell: String::new(),
                 arch: String::new(),
+                os_version: String::new(),
+                client_version: String::new(),
                 request_pre_auth_key: false,
             })
             .send()
