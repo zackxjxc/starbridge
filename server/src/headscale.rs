@@ -1,6 +1,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use starbridge_protocol::now_unix;
+use std::collections::HashSet;
 
 const PREAUTH_KEY_TTL_SECS: u64 = 600;
 
@@ -307,6 +308,48 @@ impl HeadscaleClient {
     }
 
     /// Delete offline Headscale node(s) belonging strictly to `(hs_user_id, hs_user_name)` and matching `peer_name`.
+    /// 列出指定用户当前在 Headscale 中的有效节点名集合（优先使用 `given_name`）。
+    pub async fn list_user_node_effective_names(
+        &self,
+        hs_user_id: u64,
+        hs_user_name: &str,
+    ) -> Result<HashSet<String>, HeadscaleError> {
+        let list_url = format!("{}/api/v1/node", self.api_url);
+        let resp = self
+            .auth(self.http.get(&list_url))
+            .send()
+            .await
+            .map_err(|err| HeadscaleError::Upstream(format!("查询 Headscale 节点列表失败: {err}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(HeadscaleError::Upstream(format!(
+                "查询 Headscale 节点失败 ({status}): {body}"
+            )));
+        }
+        let envelope: ListNodesEnvelope = resp
+            .json()
+            .await
+            .map_err(|err| HeadscaleError::Upstream(format!("解析 Headscale 节点列表失败: {err}")))?;
+
+        let names = envelope
+            .nodes
+            .into_iter()
+            .filter(|node| {
+                node.user.id == Some(hs_user_id)
+                    || (!hs_user_name.is_empty() && node.user.name == hs_user_name)
+            })
+            .map(|node| {
+                if !node.given_name.is_empty() {
+                    node.given_name
+                } else {
+                    node.name
+                }
+            })
+            .collect();
+        Ok(names)
+    }
+
     /// Returns the number of Headscale nodes deleted, or `HeadscaleError::NodeOnline` if a matched node is currently online.
     pub async fn delete_offline_peer_nodes(
         &self,
@@ -346,7 +389,8 @@ impl HeadscaleClient {
                 } else {
                     node.name.as_str()
                 };
-                effective_name == peer_name || node.name == peer_name
+                // 仅匹配当前有效节点名，避免已改名节点的旧原始 hostname（如 bogon）误伤在线节点或阻塞删除孤儿档案。
+                effective_name == peer_name
             })
             .collect();
 

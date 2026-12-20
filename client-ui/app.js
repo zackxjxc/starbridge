@@ -39,7 +39,13 @@
 
   async function callBackend(command, payload) {
     if (hasTauri) {
-      return window.__TAURI__.core.invoke(command, payload || {});
+      try {
+        return await window.__TAURI__.core.invoke(command, payload || {});
+      } catch (err) {
+        // Tauri v2 invoke 报错时 reject 的是纯字符串，统一转为 Error 以避免 err.message 为 undefined。
+        if (err instanceof Error) throw err;
+        throw new Error(String(err ?? '未知错误'));
+      }
     }
     const map = {
       client_version: ['GET', '/api/health'],

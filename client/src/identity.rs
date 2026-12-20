@@ -19,7 +19,8 @@ pub fn os_prefix() -> &'static str {
 }
 
 /// Sanitize a raw OS hostname into a lowercase RFC 1123 DNS label (`[a-z0-9-]`).
-/// Returns `None` if the cleaned result has fewer than 3 characters or contains no ASCII letters.
+/// Returns `None` if the cleaned result has fewer than 3 characters, contains no ASCII letters,
+/// or matches a generic temporary hostname (such as `bogon` / `localhost`).
 pub fn sanitize_peer_name(raw_hostname: &str) -> Option<String> {
     let trimmed = raw_hostname.trim();
     let base = trimmed.split('.').next().unwrap_or(trimmed);
@@ -39,7 +40,11 @@ pub fn sanitize_peer_name(raw_hostname: &str) -> Option<String> {
     }
     let cleaned = out.trim_matches('-').to_string();
     let has_alpha = cleaned.bytes().any(|b| b.is_ascii_lowercase());
-    if cleaned.len() >= 3 && has_alpha {
+    let is_placeholder = matches!(
+        cleaned.as_str(),
+        "bogon" | "localhost" | "localdomain" | "starbridge-host"
+    );
+    if cleaned.len() >= 3 && has_alpha && !is_placeholder {
         Some(cleaned)
     } else {
         None
@@ -225,6 +230,8 @@ mod tests {
         assert_eq!(sanitize_peer_name("侠客喵的电脑"), None);
         assert_eq!(sanitize_peer_name("123456"), None);
         assert_eq!(sanitize_peer_name("a"), None);
+        assert_eq!(sanitize_peer_name("bogon"), None);
+        assert_eq!(sanitize_peer_name("localhost.localdomain"), None);
 
         let generated = derive_initial_peer_name("侠客喵的电脑");
         assert!(generated.starts_with(&format!("{}-", os_prefix())));

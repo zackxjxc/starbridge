@@ -499,6 +499,16 @@ async fn tailscale_bootstrap(
         (None, None)
     };
 
+    let active_node_names = if !req.ssh_public_key.trim().is_empty() {
+        state
+            .headscale
+            .list_user_node_effective_names(hs_user_id, &hs_user_name)
+            .await
+            .ok()
+    } else {
+        None
+    };
+
     let profiles = {
         let mut guard = state.state.write().await;
         let account = guard
@@ -515,6 +525,18 @@ async fn tailscale_bootstrap(
                 || !ssh_public_key.starts_with("ssh-ed25519 "))
         {
             return Err(ApiError::bad_request("无效的 Ed25519 SSH 公钥格式"));
+        }
+
+        // 仅清理同公钥且已不在 Headscale 节点列表中的孤儿旧档案，绝不误删真实在线/已注册节点。
+        if let Some(ref live_names) = active_node_names {
+            if !ssh_public_key.is_empty() {
+                account.device_profiles.retain(|existing_peer, existing_prof| {
+                    if existing_peer == peer_name || existing_prof.ssh_public_key != ssh_public_key {
+                        return true;
+                    }
+                    live_names.contains(existing_peer)
+                });
+            }
         }
 
         let default_shell = req.default_shell.trim();
