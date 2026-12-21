@@ -401,7 +401,45 @@ impl ClientApp {
         // and clean up any temporary unjoined placeholder profile to avoid ghost offline entries.
         let mut active_peer_name = peer_name;
         if let Some(self_node) = &status.self_node {
-            if !self_node.peer_name.is_empty() && self_node.peer_name != active_peer_name {
+            let dns_first = self_node
+                .dns_name
+                .trim()
+                .trim_end_matches('.')
+                .split('.')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !dns_first.is_empty() && !dns_first.eq_ignore_ascii_case(&active_peer_name) {
+                tracing::warn!(
+                    local_peer = %active_peer_name,
+                    dns_name = %self_node.dns_name,
+                    host_name = %self_node.host_name,
+                    "检测到 Self.DNSName 与本地 identity.peer_name 不一致"
+                );
+            }
+            if !self_node.host_name.trim().is_empty()
+                && !self_node.host_name.trim().eq_ignore_ascii_case(&active_peer_name)
+                && !identity::is_placeholder_peer_name(&active_peer_name)
+            {
+                tracing::warn!(
+                    local_peer = %active_peer_name,
+                    current_host_name = %self_node.host_name,
+                    "检测到 tailscaled HostName 与本地 peer_name 不一致，正在通过 set --hostname 同步"
+                );
+                if let Err(err) = tailscale::run_tailscale_set_hostname(
+                    &tailscale_bin,
+                    &runtime.socket_path,
+                    &active_peer_name,
+                )
+                .await
+                {
+                    tracing::warn!(%err, local_peer = %active_peer_name, "同步 tailscaled hostname 失败");
+                }
+            }
+            if !self_node.peer_name.is_empty()
+                && self_node.peer_name != active_peer_name
+                && !identity::is_placeholder_peer_name(&self_node.peer_name)
+            {
                 let old_peer = active_peer_name.clone();
                 let old_is_real_peer = status.peers.iter().any(|p| p.peer_name == old_peer);
                 active_peer_name = self_node.peer_name.clone();
@@ -446,6 +484,7 @@ impl ClientApp {
                                 if let Some(self_node) = &status.self_node {
                                     if !self_node.peer_name.is_empty()
                                         && self_node.peer_name != active_peer_name
+                                        && !identity::is_placeholder_peer_name(&self_node.peer_name)
                                     {
                                         let old_peer = active_peer_name.clone();
                                         let old_is_real_peer = status

@@ -93,6 +93,7 @@ pub struct RawTailscaleNode {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ParsedPeerNode {
     pub peer_name: String,
+    pub dns_name: String,
     pub host_name: String,
     pub os: String,
     pub online: bool,
@@ -248,10 +249,31 @@ pub fn extract_dns_label(dns_name: &str, fallback_host_name: &str) -> Option<Str
         .next()
         .unwrap_or("")
         .trim();
-    if let Some(clean) = identity::sanitize_peer_name(first) {
-        return Some(clean);
+    let dns_label = identity::sanitize_dns_label(first);
+    let host_label = identity::sanitize_dns_label(fallback_host_name);
+
+    // 优先采用非占位的 DNSName 标签；若 DNSName 是 bogon 等占位名而 HostName 合法，则回退到 HostName。
+    if let Some(ref label) = dns_label {
+        if !identity::is_placeholder_peer_name(label) {
+            return Some(label.clone());
+        }
     }
-    identity::sanitize_peer_name(fallback_host_name)
+    if let Some(ref label) = host_label {
+        if !identity::is_placeholder_peer_name(label) {
+            return Some(label.clone());
+        }
+    }
+    // 若二者均为占位名（如旧节点 bogon），仍保留节点并告警，避免在线设备从列表中凭空消失。
+    if let Some(label) = dns_label.or(host_label) {
+        tracing::warn!(
+            dns_name = %dns_name.trim(),
+            host_name = %fallback_host_name.trim(),
+            resolved = %label,
+            "检测到远端或本机节点使用占位名，保留该节点以避免在线状态丢失"
+        );
+        return Some(label);
+    }
+    None
 }
 
 pub fn pick_ipv4(ips: &[String]) -> Option<Ipv4Addr> {
@@ -270,6 +292,7 @@ pub fn parse_status_json(bytes: &[u8]) -> anyhow::Result<ParsedTailscaleStatus> 
         let ips = node.tailscale_ips.unwrap_or_default();
         Some(ParsedPeerNode {
             peer_name,
+            dns_name: node.dns_name.trim().to_string(),
             host_name: node.host_name,
             os: normalize_os_label(&node.os),
             online: node.online.unwrap_or(running) && running,
@@ -294,6 +317,7 @@ pub fn parse_status_json(bytes: &[u8]) -> anyhow::Result<ParsedTailscaleStatus> 
             let ips = node.tailscale_ips.unwrap_or_default();
             Some(ParsedPeerNode {
                 peer_name,
+                dns_name: node.dns_name.trim().to_string(),
                 host_name: node.host_name,
                 os: normalize_os_label(&node.os),
                 online: node.online.unwrap_or(false),
@@ -600,6 +624,153 @@ pub async fn run_tailscale_up(
     Ok(())
 }
 
+/// 同步更新运行中 tailscaled 的 hostname，不会丢弃已保存的 `tailscaled.state`。
+pub async fn run_tailscale_set_hostname(
+    tailscale_bin: &Path,
+    socket_path: &str,
+    hostname: &str,
+) -> anyhow::Result<()> {
+    let trimmed = hostname.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("hostname 不能为空");
+    }
+    let mut cmd = configure_cli_command(tailscale_bin, socket_path);
+    cmd.arg("set").arg(format!("--hostname={trimmed}"));
+    let output = tokio::time::timeout(Duration::from_secs(10), cmd.output())
+        .await
+        .map_err(|_| anyhow::anyhow!("执行 tailscale set --hostname 超时"))??;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        anyhow::bail!("tailscale set --hostname 失败: {detail}");
+    }
+    Ok(())
+}
+
+fn contains_exact_flag_value(args: &str, flag_prefix: &str, expected_value: &str) -> bool {
+    let needle = format!("{flag_prefix}{expected_value}");
+    let mut search_from = 0usize;
+    while let Some(rel) = args[search_from..].find(&needle) {
+        let start = search_from + rel;
+        let end = start + needle.len();
+        let left_ok = start == 0 || args.as_bytes()[start - 1].is_ascii_whitespace();
+        let right_ok = end == args.len() || args.as_bytes()[end].is_ascii_whitespace();
+        if left_ok && right_ok {
+            return true;
+        }
+        search_from = start + needle.len();
+    }
+    false
+}
+
+/// 解析 `ps -ax -o pid=,args=` 输出，严格筛选属于当前 `state_dir` 与 `socket_path` 的旧受管 `tailscaled` 进程。
+/// 必须同时命中可执行文件名 `tailscaled`、精确 `--statedir=` 与精确 `--socket=`（支持包含空格的 macOS 路径），
+/// 绝不误杀系统自带 Tailscale 或其他实例。
+pub fn match_managed_tailscaled_pids(
+    ps_output: &str,
+    state_dir: &str,
+    socket_path: &str,
+    self_pid: u32,
+) -> Vec<u32> {
+    let mut pids = Vec::new();
+    for line in ps_output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(ws_idx) = trimmed.find(char::is_whitespace) else {
+            continue;
+        };
+        let Ok(pid) = trimmed[..ws_idx].parse::<u32>() else {
+            continue;
+        };
+        if pid == 0 || pid == self_pid {
+            continue;
+        }
+        let args = trimmed[ws_idx..].trim_start();
+        let cmd_part = args.split(" --").next().unwrap_or(args).trim();
+        let bin_name = cmd_part.rsplit('/').next().unwrap_or(cmd_part);
+        if bin_name != "tailscaled" {
+            continue;
+        }
+        let has_statedir = contains_exact_flag_value(args, "--statedir=", state_dir);
+        let has_socket = contains_exact_flag_value(args, "--socket=", socket_path);
+        if has_statedir && has_socket {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+#[cfg(not(windows))]
+async fn cleanup_stale_managed_tailscaled(paths: &IsolatedPaths) {
+    let output = match Command::new("ps")
+        .args(["-ax", "-o", "pid=,args="])
+        .output()
+        .await
+    {
+        Ok(out) if out.status.success() => out,
+        Ok(out) => {
+            tracing::warn!(status = ?out.status, "查询进程列表失败，跳过旧受管 tailscaled 清理");
+            return;
+        }
+        Err(err) => {
+            tracing::warn!(%err, "执行 ps 失败，跳过旧受管 tailscaled 清理");
+            return;
+        }
+    };
+    let ps_text = String::from_utf8_lossy(&output.stdout);
+    let state_dir = paths.state_dir.to_string_lossy();
+    let stale_pids = match_managed_tailscaled_pids(
+        &ps_text,
+        &state_dir,
+        &paths.socket_path,
+        std::process::id(),
+    );
+    if stale_pids.is_empty() {
+        return;
+    }
+    tracing::warn!(
+        pids = ?stale_pids,
+        socket = %paths.socket_path,
+        "发现遗留的受管 tailscaled 进程，准备安全清理"
+    );
+    for pid in &stale_pids {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .await;
+    }
+    for _ in 0..15 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let check = Command::new("ps")
+            .args(["-ax", "-o", "pid=,args="])
+            .output()
+            .await;
+        let Ok(out) = check else {
+            break;
+        };
+        let remaining = match_managed_tailscaled_pids(
+            &String::from_utf8_lossy(&out.stdout),
+            &state_dir,
+            &paths.socket_path,
+            std::process::id(),
+        );
+        if remaining.is_empty() {
+            tracing::info!(pids = ?stale_pids, "已清理遗留的受管 tailscaled 进程");
+            return;
+        }
+    }
+    for pid in &stale_pids {
+        let _ = Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status()
+            .await;
+    }
+    tracing::warn!(pids = ?stale_pids, "遗留受管 tailscaled 未在期限内退出，已发送 SIGKILL");
+}
+
 pub async fn run_tailscale_ping_until_direct(
     tailscale_bin: &Path,
     socket_path: &str,
@@ -760,6 +931,8 @@ impl TailscaleSupervisor {
         secure_store::ensure_dir_private(&self.paths.state_dir).await?;
         if let Some(sock_dir) = &self.paths.unix_socket_dir {
             secure_store::ensure_dir_private(sock_dir).await?;
+            #[cfg(not(windows))]
+            cleanup_stale_managed_tailscaled(&self.paths).await;
             let _ = tokio::fs::remove_file(&self.paths.socket_path).await;
         }
 
@@ -1091,6 +1264,85 @@ mod tests {
         write_cached_profiles(&root, &profiles).await.unwrap();
         assert_eq!(read_cached_profiles(&root).await.unwrap(), profiles);
         tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[test]
+    fn extract_dns_label_and_parse_status_preserve_bogon_peers() {
+        // DNSName=bogon + HostName=mac -> 回退到合法 HostName
+        assert_eq!(
+            extract_dns_label("bogon.starbridge.internal.", "mac"),
+            Some("mac".into())
+        );
+        // DNSName=bogon + HostName=bogon -> 保留节点不丢弃
+        assert_eq!(
+            extract_dns_label("bogon.starbridge.internal.", "bogon"),
+            Some("bogon".into())
+        );
+        // 常规节点名 -> 优先 DNSName 首段标签
+        assert_eq!(
+            extract_dns_label("macbook-pro-1.starbridge.internal.", "mac"),
+            Some("macbook-pro-1".into())
+        );
+
+        let json = br#"{
+            "BackendState": "Running",
+            "Self": {
+                "HostName": "zack-desktop",
+                "DNSName": "zack-desktop.starbridge.internal.",
+                "OS": "windows",
+                "Online": true,
+                "TailscaleIPs": ["100.64.0.1"]
+            },
+            "Peer": {
+                "nodekey:aaa": {
+                    "HostName": "mac",
+                    "DNSName": "bogon.starbridge.internal.",
+                    "OS": "macOS",
+                    "Online": true,
+                    "TailscaleIPs": ["100.64.0.2"]
+                },
+                "nodekey:bbb": {
+                    "HostName": "bogon",
+                    "DNSName": "bogon.starbridge.internal.",
+                    "OS": "macOS",
+                    "Online": true,
+                    "TailscaleIPs": ["100.64.0.3"]
+                },
+                "nodekey:ccc": {
+                    "HostName": "dev-linux",
+                    "DNSName": "dev-linux.starbridge.internal.",
+                    "OS": "linux",
+                    "Online": false,
+                    "TailscaleIPs": ["100.64.0.4"]
+                }
+            }
+        }"#;
+        let parsed = parse_status_json(json).unwrap();
+        let peer_names: Vec<&str> = parsed.peers.iter().map(|p| p.peer_name.as_str()).collect();
+        assert_eq!(peer_names, vec!["bogon", "mac", "dev-linux"]);
+        let bogon_peer = parsed.peers.iter().find(|p| p.peer_name == "bogon").unwrap();
+        assert!(bogon_peer.online);
+        assert_eq!(bogon_peer.dns_name, "bogon.starbridge.internal.");
+    }
+
+    #[test]
+    fn match_managed_tailscaled_pids_only_matches_exact_owned_instance() {
+        let state_dir = "/Users/didi/Library/Application Support/StarBridge/tailscale";
+        let socket_path = "/tmp/starbridge-501-c88e7a93/tailscaled.sock";
+        let ps = format!(
+            "\
+  101 /usr/sbin/tailscaled --state=/var/db/tailscale/tailscaled.state --socket=/var/run/tailscaled.socket\n\
+  202 /Applications/StarBridge.app/Contents/Resources/runtime/tailscaled --tun=userspace-networking --statedir={state_dir} --socket={socket_path}\n\
+  303 /Applications/StarBridge.app/Contents/Resources/runtime/tailscaled --tun=userspace-networking --statedir={state_dir}-other --socket={socket_path}\n\
+  404 /Applications/StarBridge.app/Contents/Resources/runtime/tailscaled --tun=userspace-networking --statedir={state_dir} --socket={socket_path}.bak\n\
+  505 /Applications/StarBridge.app/Contents/Resources/runtime/tailscaled --tun=userspace-networking --statedir={state_dir} --socket={socket_path}\n\
+  606 /usr/bin/python3 helper.py --statedir={state_dir} --socket={socket_path}\n"
+        );
+        // 排除 self_pid=505、系统 tailscaled(101)、前缀相似路径(303/404)与非 tailscaled 进程(606)
+        assert_eq!(
+            match_managed_tailscaled_pids(&ps, state_dir, socket_path, 505),
+            vec![202]
+        );
     }
 
     #[test]

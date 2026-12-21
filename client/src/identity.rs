@@ -18,10 +18,17 @@ pub fn os_prefix() -> &'static str {
     }
 }
 
-/// Sanitize a raw OS hostname into a lowercase RFC 1123 DNS label (`[a-z0-9-]`).
-/// Returns `None` if the cleaned result has fewer than 3 characters, contains no ASCII letters,
-/// or matches a generic temporary hostname (such as `bogon` / `localhost`).
-pub fn sanitize_peer_name(raw_hostname: &str) -> Option<String> {
+/// 判断清洗后的标签是否属于无意义的通用占位主机名（如 `bogon` / `localhost`）。
+pub fn is_placeholder_peer_name(label: &str) -> bool {
+    matches!(
+        label,
+        "bogon" | "localhost" | "localdomain" | "starbridge-host"
+    )
+}
+
+/// 仅按 RFC 1123 规则清洗主机名标签（`[a-z0-9-]`），不过滤占位名。
+/// 用于解析 Headscale / Tailscale 中已存在的节点名，避免误丢弃在线设备。
+pub fn sanitize_dns_label(raw_hostname: &str) -> Option<String> {
     let trimmed = raw_hostname.trim();
     let base = trimmed.split('.').next().unwrap_or(trimmed);
     let mut out = String::with_capacity(base.len().min(48));
@@ -40,14 +47,22 @@ pub fn sanitize_peer_name(raw_hostname: &str) -> Option<String> {
     }
     let cleaned = out.trim_matches('-').to_string();
     let has_alpha = cleaned.bytes().any(|b| b.is_ascii_lowercase());
-    let is_placeholder = matches!(
-        cleaned.as_str(),
-        "bogon" | "localhost" | "localdomain" | "starbridge-host"
-    );
-    if cleaned.len() >= 3 && has_alpha && !is_placeholder {
+    if cleaned.len() >= 3 && has_alpha {
         Some(cleaned)
     } else {
         None
+    }
+}
+
+/// Sanitize a raw OS hostname into a lowercase RFC 1123 DNS label (`[a-z0-9-]`).
+/// Returns `None` if the cleaned result has fewer than 3 characters, contains no ASCII letters,
+/// or matches a generic temporary hostname (such as `bogon` / `localhost`).
+pub fn sanitize_peer_name(raw_hostname: &str) -> Option<String> {
+    let cleaned = sanitize_dns_label(raw_hostname)?;
+    if is_placeholder_peer_name(&cleaned) {
+        None
+    } else {
+        Some(cleaned)
     }
 }
 

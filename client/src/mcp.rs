@@ -1660,6 +1660,7 @@ mod tests {
 
         let peers = vec![ParsedPeerNode {
             peer_name: "win-9c4e12".into(),
+            dns_name: "win-9c4e12.starbridge.internal.".into(),
             host_name: "DESKTOP-COMPANY".into(),
             os: "windows".into(),
             online: true,
@@ -1683,6 +1684,7 @@ mod tests {
             backend_state: "Running".into(),
             self_node: Some(ParsedPeerNode {
                 peer_name: "zack-mbp".into(),
+                dns_name: "zack-mbp.starbridge.internal.".into(),
                 host_name: "zack-mbp".into(),
                 os: "macOS".into(),
                 online: true,
