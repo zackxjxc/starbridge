@@ -158,7 +158,10 @@ fn create_tray(handle: &tauri::AppHandle) -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray-mac-template.png"))?;
     #[cfg(not(target_os = "macos"))]
-    let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray-win.png"))?;
+    let icon = handle
+        .default_window_icon()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("缺少应用图标"))?;
     let tray = TrayIconBuilder::with_id("main")
         .icon(icon)
         .icon_as_template(cfg!(target_os = "macos"))
