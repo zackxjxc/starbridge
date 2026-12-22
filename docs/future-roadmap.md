@@ -39,3 +39,57 @@
 ### 3. Windows 主程序接入 SignPath Foundation 开源代码签名
 - **现状说明**：包内的 `tailscaled.exe` 与 `tailscale.exe` 已直接提取自官方 MSI，具备 `Tailscale Inc.` 原厂微软商业数字签名，免除杀软对组网引擎的误报拦截；自编译的 `starbridge.exe` 与 `starbridge-mcp.exe` 从浏览器下载解压后带有 NTFS `Mark-of-the-Web` 标记，首次运行可能提示未知发布者。
 - **升级时机与方案**：待项目积累正式公开 Release 版本及一定外部社区用户量、满足 SignPath Foundation 开源项目人工审核门槛后，接入 `signpath/github-action-submit-signing-request` 云端托管自动签名流水线——既可使全包 `.exe` 拥有微软信任的 `SignPath Foundation` 机构数字签名、彻底消除首次下载 SmartScreen 提示，又无需承担商业证书年费或暴露个人开发者实名隐私。
+
+---
+
+## 三、待讨论改进项（提权与自启策略）
+
+以下为暂缓、留待后续讨论拍板的待办事项：
+
+### 1. Windows「管理员自启」逻辑与三态设计
+- **交互方案**：考虑是否与现有「开机自启」合并，做成三态选择：**不自启 / 自启 / 管理员自启**（如通过任务计划程序 `Task Scheduler` 高权限触发，避免 UAC 弹窗卡住开机流程）。
+- **UI 状态展示**：在界面上增加当前运行态标识，明确显示本机**当前是否以管理员权限启动/自启**。
+- **协议影响**：如需让其他设备或 AI 感知远端节点是否处于提权状态，可能需要同步评估是否升级服务端协议与设备元数据字段。
+- **Windows 权限模型三难取舍**（内置 SSHD 直接继承主进程 token，参见 `client/src/sshd.rs`）：
+  1. **普通权限常驻**：最简单、无 token/映射盘/UIPI 差异坑，但远端无法无人值守自动提权（UAC 会拦截）；
+  2. **管理员常驻（不降权）**：可无人值守提权，但所有 SSH/AI 命令均带管理员 token，存在用户上下文差异与误操作风险；
+  3. **管理员常驻 + 按命令区分 `elevated`（默认降权）**：最完整但需维护 Windows `CreateProcessWithTokenW` 降权与 ConPTY 适配。
+  - **初步倾向**：日常开发保持普通权限常驻，暂不急于实现复杂降权逻辑；若后续确有无人值守运维刚需，再将「管理员自启 + `elevated` 参数」一并立项评估。
+
+### 2. macOS 是否增加 `root` / `sudo` 启动模式
+- **待评估问题**：macOS 端暂不确定是否需要提供 `root` / `sudo` 启动选项（常规场景下用户态 `tailscaled` 无需提权即可运行）。
+- **权限边界待设计**：若未来确需支持提权运行，需先厘清以下安全与体验问题：
+  - 数据目录与 Unix Socket 的属主/权限归属（避免 `root` 启动后普通用户态 MCP 或桌面端无法读写）；
+  - 提权方式与授权交互（如 `LaunchDaemon` vs 按需提权辅助工具 vs `sudo`）；
+  - 提权后子进程（`tailscaled`、内置 SSHD 执行命令）的最小权限隔离策略。
+
+---
+
+## 四、Windows 11 虚拟机多代码页测试反馈待办（待讨论，暂不施工）
+
+以下 4 项来源于 `didi_vm_win11` 多代码页（`CP1252` / `UTF-8 65001` / `CP936`）重启切换与远程自动化实测：
+
+### 1. Windows 开机自启内置「任务计划程序 / 服务模式」（高优先级）
+- **现状与定位**：当前 `client/src/desktop.rs` 使用 `tauri-plugin-autostart`（普通登录启动项 `Run` / `shell:startup`）。若用户右键勾选 exe「以管理员身份运行」（`RUNASADMIN`），Explorer 会静默跳过启动项；且 `AutoAdminLogon=0` 停在登录屏时不会触发自启。
+- **待评估方案**：
+  - 支持通过 Windows 任务计划程序注册自启（可选「使用最高权限运行」、「不管用户是否登录都要运行 / 仅登录后运行」、可选延迟启动如 `15~20s`）；
+  - UI 检测并提示取消 exe 兼容性 `RUNASADMIN` 标记，避免冲突。
+- **分类与风险**：属于**需权衡的交互与权限改动**（涉及 Task Scheduler 注册/注销、登录前运行时的 Session 0 / 无桌面托盘兼容、以及上述管理员 token 影响）。
+
+### 2. `remote_ssh_exec` 在非 UTF-8 Windows 下正确处理子进程输出编码
+- **现状与定位**：`client/src/sshd.rs`（`build_exec_command`）目前强制了 PowerShell UTF-8 控制台编码与 `PYTHONUTF8=1`，但在 `CP936`（GBK）默认代码页下运行原生 `.exe` 时，程序自身输出的 GBK 字节仍会在回传时被按 UTF-8 解码导致乱码。
+- **待评估方案**：
+  - 检查 Windows 端输出采集与 `client/src/mcp.rs` 解码链路，探索自动按控制台/系统代码页（或 UTF-8 校验失败后回退 `GBK`/`CP936`）转成 UTF-8，或新增可选 `encoding` 参数；
+  - 需确保不破坏本身输出 UTF-8 的命令（如 `chcp 65001` 或显式 UTF-8 程序）。
+- **分类与风险**：偏向**最小安全修复**（若采用「先严格按 UTF-8 解码、失败再按代码页/OEM 回退」，兼容性风险较低；若需引入编码库依赖则需评估体积）。
+
+### 3. `remote_upload_file` 支持自动创建远端父目录
+- **现状与定位**：`client/src/mcp.rs`（`build_scp_args` / 上传执行逻辑）直接调用系统 `scp`，当远端父目录不存在（如 `C:/cn_unicode_test/bin`）时直接报错 `stat remote: No such file or directory`，调用方需额外先执行一次 `remote_ssh_exec` 建目录。
+- **待评估方案**：默认或在新增参数 `create_parents: true` 下自动创建远端缺失父目录（兼容 Windows 盘符路径、正/反斜杠与中文/Emoji 路径），或评估改用内置 `russh-sftp` 建目录后直传。
+- **分类与风险**：属于**最小安全修复**（需注意路径规范化、防止误把远端文件路径当目录创建，以及跨 Windows/POSIX 路径分隔符兼容）。
+
+### 4. 明确 `remote_upload_file` `recursive: true` 的目录落盘语义
+- **现状与定位**：`client/src/mcp.rs` 中 `recursive: true` 直接映射为 `scp -r`，上传本地目录 `cn_vm_tests` 到 `C:/cn_unicode_test/bin` 时实际落在 `C:/cn_unicode_test/bin/cn_vm_tests/`，但 MCP schema/description 未写明，易造成误解。
+- **待评估方案**：
+  - **最小安全修复**：先在 `remote_upload_file` 的 MCP `description` 与相关文档中明示该 `scp -r` 落盘语义；
+  - **可选权衡**：后续评估是否增加明确参数或子语义支持「将目录内容铺平复制到目标目录」。
