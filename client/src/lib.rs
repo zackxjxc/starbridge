@@ -233,6 +233,21 @@ pub async fn detect_tun_fake_ip(urls: &[&str]) -> bool {
     false
 }
 
+fn apply_deleted_device_state(
+    inner: &mut AppInner,
+    peer_name: &str,
+    updated_profiles: HashMap<String, DeviceProfile>,
+) {
+    inner.profiles = updated_profiles;
+    // 同步剔除 tailscaled 内存缓存中的已删节点，避免收到 Headscale 删除推送前短暂回退显示裸节点名。
+    if let Some(live) = inner.live_status.as_mut() {
+        live.peers.retain(|p| p.peer_name != peer_name);
+    }
+    inner.ping_probes.remove(peer_name);
+    inner.probing_peers.remove(peer_name);
+    inner.bootstrapped_peers.remove(peer_name);
+}
+
 impl ClientApp {
     pub async fn load(root: PathBuf) -> anyhow::Result<Self> {
         Self::load_with_explicit_dir(root, None).await
@@ -1065,7 +1080,7 @@ impl ClientApp {
             .map_err(ClientError::network)?;
         let updated: DeviceProfilesResponse = Self::parse_api_response(resp).await?;
         let _ = tailscale::write_cached_profiles(&self.root, &updated.profiles).await;
-        self.inner.write().await.profiles = updated.profiles;
+        apply_deleted_device_state(&mut *self.inner.write().await, &peer_name, updated.profiles);
         Ok(self.snapshot().await)
     }
 
@@ -1470,5 +1485,79 @@ mod tests {
         assert!(!is_fake_ip(IpAddr::V4(Ipv4Addr::new(198, 20, 0, 1))));
         assert!(!is_fake_ip(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
         assert!(!is_fake_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+    }
+
+    #[test]
+    fn deleted_device_clears_stale_live_status_peer_cache() {
+        let make_peer = |peer_name: &str, online: bool| tailscale::ParsedPeerNode {
+            peer_name: peer_name.into(),
+            dns_name: format!("{peer_name}.starbridge.internal."),
+            host_name: peer_name.into(),
+            os: "Windows".into(),
+            online,
+            cur_addr: String::new(),
+            relay: String::new(),
+            ipv4: None,
+        };
+        let mut inner = AppInner {
+            config: ClientConfig::default(),
+            identity: identity::LocalIdentity {
+                peer_name: "zack-desktop".into(),
+            },
+            session: None,
+            allow_registration: None,
+            profiles: HashMap::from([(
+                "zack-pc".into(),
+                DeviceProfile {
+                    peer_name: "zack-pc".into(),
+                    display_name: "虚拟机 VM11".into(),
+                    note: String::new(),
+                    direct_only: false,
+                    ssh_user: String::new(),
+                    ssh_public_key: String::new(),
+                    default_shell: String::new(),
+                    arch: String::new(),
+                    os_version: String::new(),
+                    client_version: String::new(),
+                    updated_at: 0,
+                },
+            )]),
+            ping_probes: HashMap::from([(
+                "zack-pc".into(),
+                tailscale::PeerPingProbe {
+                    mode: "relay".into(),
+                    latency_ms: Some(12),
+                    probed_at: 100,
+                },
+            )]),
+            probing_peers: HashSet::from(["zack-pc".into()]),
+            live_status: Some(tailscale::ParsedTailscaleStatus {
+                backend_state: "Running".into(),
+                self_node: None,
+                peers: vec![make_peer("zack-pc", false), make_peer("mac", true)],
+            }),
+            network_state: "connected".into(),
+            last_error: None,
+            control_url: String::new(),
+            tun_fake_ip_detected: false,
+            bootstrapped_peers: HashSet::from(["zack-pc".into(), "mac".into()]),
+            client_pubkey: String::new(),
+        };
+
+        apply_deleted_device_state(&mut inner, "zack-pc", HashMap::new());
+
+        let peers: Vec<&str> = inner
+            .live_status
+            .as_ref()
+            .unwrap()
+            .peers
+            .iter()
+            .map(|p| p.peer_name.as_str())
+            .collect();
+        assert_eq!(peers, vec!["mac"]);
+        assert!(!inner.ping_probes.contains_key("zack-pc"));
+        assert!(!inner.probing_peers.contains("zack-pc"));
+        assert!(!inner.bootstrapped_peers.contains("zack-pc"));
+        assert!(inner.bootstrapped_peers.contains("mac"));
     }
 }

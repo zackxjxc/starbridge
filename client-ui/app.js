@@ -358,7 +358,7 @@
         ${editingSelf ? renderInlineEditor(selfDev.peer_name, false) : ''}
       </section>
       ${s.tun_fake_ip_detected ? `<div id="fake-ip-notice" class="gentle-banner" role="status">${esc(t('检测到代理软件 TUN (Fake-IP) 劫持了服务器域名，建议在代理软件中将控制面与 Headscale 域名设为直连 (DIRECT / fake-ip-filter)'))}</div>` : ''}
-      ${errText ? `<div class="alert" role="alert" style="margin:8px 14px 0">${esc(errText)}</div>` : ''}
+      ${errText ? `<div class="alert" role="alert" style="margin:8px 14px 0"><span class="alert-text">${esc(errText)}</span><button type="button" class="alert-close" data-action="dismiss-error" title="${esc(t('关闭'))}" aria-label="${esc(t('关闭'))}">&times;</button></div>` : ''}
       <section class="device-list">${peersHtml}</section>
       <footer class="bottom-bar">
         <span class="badge ${badgeCls}">${esc(badgeLabel)}</span>
@@ -583,8 +583,12 @@
     } else if (action === 'cancel-edit') {
       ui.editingPeer = null;
       render();
+    } else if (action === 'dismiss-error') {
+      ui.errorSource = '';
+      render();
     } else if (action === 'delete-peer') {
       const peerName = actionEl.dataset.peer;
+      let shouldRefreshAfterDelete = false;
       ui.busy = true;
       render();
       try {
@@ -595,9 +599,14 @@
         showToast(t('已移除离线设备'));
       } catch (err) {
         ui.errorSource = i18n.source(err.message);
+        shouldRefreshAfterDelete = true;
       } finally {
         ui.busy = false;
         render();
+      }
+      if (shouldRefreshAfterDelete) {
+        // 删除报错（如记录已不存在）时顺便拉取最新状态，避免旧节点继续滞留在列表里。
+        refreshState();
       }
     } else if (action === 'ping-peers') {
       if (ui.pinging) return;
