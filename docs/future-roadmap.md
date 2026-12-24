@@ -97,3 +97,24 @@
 - **待评估方案**：
   - **最小安全修复**：先在 `remote_upload_file` 的 MCP `description` 与相关文档中明示该 `scp -r` 落盘语义；
   - **可选权衡**：后续评估是否增加明确参数或子语义支持「将目录内容铺平复制到目标目录」。
+
+---
+
+## 五、待查 Bug 与可观测性改进项
+
+### 1. macOS 节点 `didi_mac` 变回 `bogon`（待查根因 + 增强日志以便抓现场）
+- **现象与时间线（2026-12-23 排查）**：
+  - 原先已重命名为 `didi_mac` 的远端 Mac 节点突然变回 `bogon`，两端 `device-profiles.json` 中 `peer_id` 为 `zacks-macbook-pro`，`display_name` 均为 `"bogon"`，且 `updated_at` 均为 `2026-12-23 15:27:21`（`1798010841`）；
+  - 该 Mac 的 `config.json` / `client_ed25519` 创建于 `Dec 20 05:16`，但 `identity.json` 修改时间变为 `Dec 23 15:26`（晚 3 天），说明期间触发过一次 `identity.json` 重新写入/初始化；
+  - Mac 未设置系统 `HostName`（`scutil --get HostName` 为 `not set`，`LocalHostName` 为 `ZACKs-MacBook-Pro`，当前 `hostname` 为 `localhost`），`tailscaled.log` 在 `2026/12/21` 曾记录 `host="bogon"`，到 `2026-12-23 15:27:22` 才变为 `zacks-macbook-pro`；
+  - 期间曾升级过一次 macOS（升级本身不会直接改写服务端已有 `display_name`，但可能导致未设 `HostName` 的机器在特定网络/DNS 环境下返回 `bogon`）。
+- **重点怀疑根因（按概率排序）**：
+  1. **`peer_name` 变更 + `raw_hostname()` 不可靠 + `load_or_init_identity` 静默重建叠加**：
+     - 服务端 `account.device_profiles` 以 `peer_name` 为 key（`server/src/lib.rs`），只要客户端上报的 `peer_name` 在服务端不存在，bootstrap 会走 `else` 新建分支并用 `unique_initial_display_name(raw_hostname)` 初始化 `display_name`，不会继承旧名；
+     - `client/src/identity.rs` 中 macOS 直接调用 `hostname`，未优先读取 `scutil --get LocalHostName` / `ComputerName`；
+     - `load_or_init_identity` 若遇到 `identity.json` 缺失、损坏或校验失败，会静默重建并覆盖写回，缺少显式告警日志。
+  2. **服务端状态丢失或被回滚**：若服务端 `account.device_profiles` 丢失该 `peer_name` 记录，下次 bootstrap 同样会用当时上报的 `raw_hostname` 重建档案。
+- **待评估修复与日志增强方向**：
+  - macOS 上 `raw_hostname()` 优先读取 `scutil --get LocalHostName`（或 `ComputerName`），并过滤 `bogon`、`localhost` 等占位名；
+  - `load_or_init_identity` 在读取/解析已有 `identity.json` 失败或触发覆盖写入时记录清晰的 `WARN`/`ERROR` 日志（含原因与旧/新 `peer_name`）；
+  - 服务端/客户端在 `device_profiles` 建档或重连时，若走了「新建档案」分支，打印一条结构化日志（记录 `peer_name`、`raw_hostname`、`initial_display_name` 及现有档案 key 列表摘要），便于下次复发一眼定位。
