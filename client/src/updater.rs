@@ -1163,6 +1163,18 @@ where
         let _ = tokio::fs::remove_file(&zip_path).await;
 
         let payload_root = find_extracted_payload_root(&staging_dir);
+        #[cfg(target_os = "macos")]
+        if payload_root
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+        {
+            let payload_for_sign = payload_root.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                try_resign_macos_app_if_cert_present(&payload_for_sign);
+            })
+            .await;
+        }
         if can_write_install {
             let payload_clone = payload_root.clone();
             let install_clone = install_dir.to_path_buf();
@@ -1465,6 +1477,238 @@ fn run_macos_admin_apply(staging_dir: &Path, install_dir: &Path) -> anyhow::Resu
         let err = String::from_utf8_lossy(&output.stderr);
         anyhow::bail!("macOS 管理员授权升级失败: {}", err.trim());
     }
+    Ok(())
+}
+
+/// macOS 本地自签名证书通用名称（用于升级后保持固定代码签名身份，避免重复触发 TCC 文件夹授权弹窗）。
+pub const MACOS_LOCAL_SIGN_CERT_NAME: &str = "StarBridge Local Sign";
+
+/// 解析 `security find-identity -v -p codesigning` 输出，判断是否存在指定名称的有效代码签名证书。
+pub fn parse_codesign_identity_present(output: &str, cert_name: &str) -> bool {
+    let quoted = format!("\"{cert_name}\"");
+    output
+        .lines()
+        .any(|line| line.contains(&quoted) && !line.contains("CSSMERR_"))
+}
+
+/// 生成兼容 macOS 自带 LibreSSL 与 OpenSSL 的代码签名自签名证书配置。
+pub fn build_local_codesign_openssl_config(cert_name: &str) -> String {
+    format!(
+        "[req]\n\
+distinguished_name = req_dn\n\
+x509_extensions = v3_codesign\n\
+prompt = no\n\
+\n\
+[req_dn]\n\
+CN = {cert_name}\n\
+\n\
+[v3_codesign]\n\
+basicConstraints = critical,CA:FALSE\n\
+keyUsage = critical,digitalSignature\n\
+extendedKeyUsage = critical,codeSigning\n"
+    )
+}
+
+/// 检测本机是否已安装并信任 `StarBridge Local Sign` 代码签名证书（非 macOS 恒返回 `true` 表示无需提示）。
+#[cfg(target_os = "macos")]
+pub fn has_macos_local_signing_cert() -> bool {
+    let Ok(out) = std::process::Command::new("/usr/bin/security")
+        .args(["find-identity", "-v", "-p", "codesigning"])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    parse_codesign_identity_present(
+        &String::from_utf8_lossy(&out.stdout),
+        MACOS_LOCAL_SIGN_CERT_NAME,
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn has_macos_local_signing_cert() -> bool {
+    true
+}
+
+/// 若本机存在 `StarBridge Local Sign` 证书，静默对目标 `.app` 包执行重签；无证书时静默跳过。
+#[cfg(target_os = "macos")]
+pub fn try_resign_macos_app_if_cert_present(app_bundle: &Path) -> bool {
+    if !has_macos_local_signing_cert() {
+        return false;
+    }
+    let status = std::process::Command::new("/usr/bin/codesign")
+        .args(["--force", "--deep", "--sign", MACOS_LOCAL_SIGN_CERT_NAME])
+        .arg(app_bundle)
+        .status();
+    match status {
+        Ok(s) if s.success() => {
+            tracing::info!(app = %app_bundle.display(), cert = MACOS_LOCAL_SIGN_CERT_NAME, "已使用本机签名证书静默重签更新包");
+            true
+        }
+        Ok(s) => {
+            tracing::warn!(app = %app_bundle.display(), ?s, "使用本机签名证书重签更新包失败");
+            false
+        }
+        Err(err) => {
+            tracing::warn!(app = %app_bundle.display(), %err, "执行 codesign 重签更新包失败");
+            false
+        }
+    }
+}
+
+/// 创建并信任 `StarBridge Local Sign` 本地代码签名证书，并立即对当前运行的 `.app` 包执行一次重签。
+/// 首次信任证书时会触发一次 macOS 系统密码 / Touch ID 确认，之后升级重签均完全静默。
+#[cfg(target_os = "macos")]
+pub fn setup_macos_local_signing_cert(current_exe: &Path) -> anyhow::Result<()> {
+    if !has_macos_local_signing_cert() {
+        let home = std::env::var("HOME")
+            .map_err(|_| anyhow::anyhow!("无法获取当前用户主目录 HOME"))?;
+        let keychain = PathBuf::from(&home).join("Library/Keychains/login.keychain-db");
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "starbridge-local-sign-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&tmp_dir)?;
+        let cleanup = || {
+            let _ = fs::remove_dir_all(&tmp_dir);
+        };
+
+        let cnf_path = tmp_dir.join("codesign.cnf");
+        let key_path = tmp_dir.join("key.pem");
+        let cert_path = tmp_dir.join("cert.pem");
+        let p12_path = tmp_dir.join("cert.p12");
+        let p12_pass = uuid::Uuid::new_v4().to_string();
+
+        if let Err(err) = fs::write(&cnf_path, build_local_codesign_openssl_config(MACOS_LOCAL_SIGN_CERT_NAME)) {
+            cleanup();
+            return Err(err.into());
+        }
+
+        let req_out = std::process::Command::new("/usr/bin/openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-days",
+                "3650",
+                "-config",
+            ])
+            .arg(&cnf_path)
+            .arg("-keyout")
+            .arg(&key_path)
+            .arg("-out")
+            .arg(&cert_path)
+            .output();
+        let req_ok = matches!(&req_out, Ok(o) if o.status.success());
+        if !req_ok {
+            let detail = req_out
+                .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
+                .unwrap_or_else(|e| e.to_string());
+            cleanup();
+            anyhow::bail!("生成本机签名证书失败: {detail}");
+        }
+
+        // 先尝试不带 -legacy（macOS 自带 LibreSSL 默认支持）；若遇 OpenSSL 3 算法不兼容则回退 -legacy。
+        let pass_arg = format!("pass:{p12_pass}");
+        let export_p12 = |legacy: bool| {
+            let mut cmd = std::process::Command::new("/usr/bin/openssl");
+            cmd.arg("pkcs12").arg("-export");
+            if legacy {
+                cmd.arg("-legacy");
+            }
+            cmd.arg("-out")
+                .arg(&p12_path)
+                .arg("-inkey")
+                .arg(&key_path)
+                .arg("-in")
+                .arg(&cert_path)
+                .arg("-passout")
+                .arg(&pass_arg)
+                .output()
+        };
+        let p12_res = match export_p12(true) {
+            Ok(o) if o.status.success() => Ok(o),
+            _ => export_p12(false),
+        };
+        if !matches!(&p12_res, Ok(o) if o.status.success()) {
+            let detail = p12_res
+                .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
+                .unwrap_or_else(|e| e.to_string());
+            cleanup();
+            anyhow::bail!("打包本机签名证书失败: {detail}");
+        }
+
+        let import_out = std::process::Command::new("/usr/bin/security")
+            .arg("import")
+            .arg(&p12_path)
+            .arg("-k")
+            .arg(&keychain)
+            .arg("-P")
+            .arg(&p12_pass)
+            .args(["-T", "/usr/bin/codesign", "-T", "/usr/bin/security"])
+            .output();
+        if !matches!(&import_out, Ok(o) if o.status.success()) {
+            let detail = import_out
+                .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
+                .unwrap_or_else(|e| e.to_string());
+            cleanup();
+            anyhow::bail!("导入证书到登录钥匙串失败: {detail}");
+        }
+
+        let trust_out = std::process::Command::new("/usr/bin/security")
+            .args(["add-trusted-cert", "-r", "trustRoot", "-p", "codeSign", "-k"])
+            .arg(&keychain)
+            .arg(&cert_path)
+            .output();
+        cleanup();
+        if !matches!(&trust_out, Ok(o) if o.status.success()) {
+            let detail = trust_out
+                .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
+                .unwrap_or_else(|e| e.to_string());
+            if detail.contains("canceled") || detail.contains("cancelled") || detail.contains("-128") {
+                anyhow::bail!("已取消系统信任授权，未完成本机签名配置");
+            }
+            anyhow::bail!("设置证书代码签名信任失败: {detail}");
+        }
+    }
+
+    // 证书就绪后，顺手对当前运行的 StarBridge.app 做一次重签（若当前目录可写直接签，不可写则通过提权指定用户钥匙串重签）。
+    if let Some(app_bundle) = detect_install_dir(current_exe) {
+        if app_bundle
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+        {
+            if !try_resign_macos_app_if_cert_present(&app_bundle) {
+                if let Ok(home) = std::env::var("HOME") {
+                    let keychain = PathBuf::from(&home).join("Library/Keychains/login.keychain-db");
+                    let esc = |p: &Path| p.to_string_lossy().replace('\'', "'\\''");
+                    let shell_cmd = format!(
+                        "/usr/bin/codesign --force --deep --keychain '{}' --sign '{}' '{}'",
+                        esc(&keychain),
+                        MACOS_LOCAL_SIGN_CERT_NAME,
+                        esc(&app_bundle)
+                    );
+                    let apple_script = format!(
+                        "do shell script \"{}\" with administrator privileges",
+                        shell_cmd.replace('\\', "\\\\").replace('"', "\\\"")
+                    );
+                    let _ = std::process::Command::new("/usr/bin/osascript")
+                        .args(["-e", &apple_script])
+                        .status();
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn setup_macos_local_signing_cert(_current_exe: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
@@ -2046,5 +2290,23 @@ mod tests {
         .await;
         assert!(matches!(res_up_to_date, Ok(None)));
         let _ = fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn parses_macos_codesign_identity_and_builds_valid_openssl_config() {
+        let valid_out = r#"  1) AABBCCDD11223344556677889900AABBCCDD1122 "StarBridge Local Sign"
+     1 valid identities found
+"#;
+        assert!(parse_codesign_identity_present(valid_out, MACOS_LOCAL_SIGN_CERT_NAME));
+
+        let untrusted_out = r#"  1) AABBCCDD11223344556677889900AABBCCDD1122 "StarBridge Local Sign" (CSSMERR_TP_NOT_TRUSTED)
+     0 valid identities found
+"#;
+        assert!(!parse_codesign_identity_present(untrusted_out, MACOS_LOCAL_SIGN_CERT_NAME));
+        assert!(!parse_codesign_identity_present("0 valid identities found\n", MACOS_LOCAL_SIGN_CERT_NAME));
+
+        let cnf = build_local_codesign_openssl_config(MACOS_LOCAL_SIGN_CERT_NAME);
+        assert!(cnf.contains("CN = StarBridge Local Sign"));
+        assert!(cnf.contains("extendedKeyUsage = critical,codeSigning"));
     }
 }

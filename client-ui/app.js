@@ -25,6 +25,9 @@
     pinging: false,
     updating: false,
     updateConfirm: null,
+    localSignModalOpen: false,
+    localSignBusy: false,
+    localSignAutoShown: false,
     editingPeer: null,
     editDraft: { display_name: '', note: '', ssh_user: '', direct_only: false },
     menuOpen: false,
@@ -57,6 +60,7 @@
       username: snap.username,
       last_error: snap.last_error,
       tun_fake_ip_detected: snap.tun_fake_ip_detected,
+      macos_local_sign_needed: Boolean(snap.macos_local_sign_needed),
       self_device: snap.self_device,
       update: updShell,
     });
@@ -132,6 +136,8 @@
       client_apply_update: ['POST', '/api/update/apply', {}],
       client_schedule_update_on_idle: ['POST', '/api/update/schedule-idle', {}],
       client_cancel_scheduled_update: ['POST', '/api/update/cancel-idle', {}],
+      client_setup_macos_local_sign: ['POST', '/api/macos/local-sign/setup', {}],
+      client_dismiss_macos_local_sign_prompt: ['POST', '/api/macos/local-sign/dismiss', {}],
     };
     if (command === 'client_get_autostart') return false;
     if (command === 'client_set_autostart') return Boolean(payload && payload.enabled);
@@ -491,6 +497,20 @@
       </div>`;
     }
 
+    let localSignModalHtml = '';
+    if (ui.localSignModalOpen) {
+      localSignModalHtml = `<div class="modal-backdrop" data-action="close-local-sign-modal">
+        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="local-sign-modal-title">
+          <h3 id="local-sign-modal-title" class="modal-title">${esc(t('配置本机签名'))}</h3>
+          <p class="modal-desc">${esc(t('尚未配置本机信任证书。创建一次后，后续版本升级将自动保留 macOS 系统授权，无需每次重复允许访问文件夹（首次信任需确认一次系统密码或触控 ID）。'))}</p>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-sm" data-action="close-local-sign-modal" ${ui.localSignBusy ? 'disabled' : ''}>${esc(t('暂不配置'))}</button>
+            <button type="button" class="btn btn-sm btn-update" data-action="confirm-setup-local-sign" ${ui.localSignBusy ? 'disabled' : ''}>${esc(ui.localSignBusy ? t('配置中…') : t('立即配置'))}</button>
+          </div>
+        </div>
+      </div>`;
+    }
+
     return `<main class="main-page">
       <section class="self-bar">
         <div class="self-top">
@@ -512,12 +532,16 @@
       ${errText ? `<div class="alert" role="alert" style="margin:8px 14px 0"><span class="alert-text">${esc(errText)}</span><button type="button" class="alert-close" data-action="dismiss-error" title="${esc(t('关闭'))}" aria-label="${esc(t('关闭'))}">&times;</button></div>` : ''}
       <section id="device-list" class="device-list">${peersHtml}</section>
       <footer class="bottom-bar">
-        <span id="network-badge" class="badge ${badgeCls}">${esc(badgeLabel)}</span>
+        <div class="bottom-left">
+          <span id="network-badge" class="badge ${badgeCls}">${esc(badgeLabel)}</span>
+          ${s.macos_local_sign_needed ? `<button type="button" class="btn-sign-hint" data-action="open-local-sign-modal" title="${esc(t('创建一次本机信任证书，避免升级后反复弹出系统授权窗口'))}">${esc(t('配置本机签名'))}</button>` : ''}
+        </div>
         <div class="bottom-actions">
           <button type="button" class="btn btn-sm" data-action="copy-mcp">${esc(t('复制 MCP 配置'))}</button>
         </div>
       </footer>
       ${updateModalHtml}
+      ${localSignModalHtml}
     </main>`;
   }
 
@@ -563,6 +587,14 @@
       if (!ui.authTouchedUrl && snap.server_url) ui.authDraft.server_url = snap.server_url;
       if (!ui.authTouchedUser && snap.last_username) ui.authDraft.username = snap.last_username;
       ui.editingPeer = null;
+    } else if (
+      snap.macos_local_sign_needed
+      && !snap.macos_local_sign_prompted
+      && !ui.localSignAutoShown
+      && !ui.localSignModalOpen
+    ) {
+      ui.localSignAutoShown = true;
+      ui.localSignModalOpen = true;
     }
   }
 
@@ -790,6 +822,36 @@
         ui.errorSource = i18n.source(err.message);
       }
       render();
+    } else if (action === 'open-local-sign-modal') {
+      ui.localSignModalOpen = true;
+      render();
+    } else if (action === 'close-local-sign-modal') {
+      if (ui.localSignBusy) return;
+      if (actionEl.classList.contains('modal-backdrop') && event.target !== actionEl) return;
+      ui.localSignModalOpen = false;
+      if (ui.state && !ui.state.macos_local_sign_prompted) {
+        callBackend('client_dismiss_macos_local_sign_prompt')
+          .then((snap) => applySnapshot(snap))
+          .catch(() => {});
+      }
+      render();
+    } else if (action === 'confirm-setup-local-sign') {
+      if (ui.localSignBusy) return;
+      ui.localSignBusy = true;
+      ui.errorSource = '';
+      render();
+      try {
+        const snap = await callBackend('client_setup_macos_local_sign');
+        ui.localSignModalOpen = false;
+        applySnapshot(snap);
+        showToast(t('已启用本机签名，后续升级将自动保留系统授权'));
+      } catch (err) {
+        ui.localSignModalOpen = false;
+        ui.errorSource = i18n.source(err.message);
+      } finally {
+        ui.localSignBusy = false;
+        render();
+      }
     } else if (action === 'delete-peer') {
       const peerName = actionEl.dataset.peer;
       let shouldRefreshAfterDelete = false;
@@ -975,7 +1037,7 @@
   }
 
   async function refreshState() {
-    if (ui.busy || ui.updating || ui.pinging || ui.editingPeer || ui.updateConfirm || ui.settingsOpen || ui.menuOpen || isEditingInput()) return;
+    if (ui.busy || ui.updating || ui.pinging || ui.editingPeer || ui.updateConfirm || ui.localSignModalOpen || ui.localSignBusy || ui.settingsOpen || ui.menuOpen || isEditingInput()) return;
     if (ui.state && !ui.state.logged_in) return;
     try {
       const snap = await callBackend('client_state');

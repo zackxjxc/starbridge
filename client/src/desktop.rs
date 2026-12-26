@@ -371,6 +371,22 @@ async fn client_cancel_scheduled_update(
     app.cancel_scheduled_update().await.map_err(|e| e.message)
 }
 
+#[tauri::command]
+async fn client_setup_macos_local_sign(
+    app: tauri::State<'_, ClientApp>,
+) -> Result<ClientSnapshot, String> {
+    app.setup_macos_local_sign().await.map_err(|e| e.message)
+}
+
+#[tauri::command]
+async fn client_dismiss_macos_local_sign_prompt(
+    app: tauri::State<'_, ClientApp>,
+) -> Result<ClientSnapshot, String> {
+    app.dismiss_macos_local_sign_prompt()
+        .await
+        .map_err(|e| e.message)
+}
+
 pub fn run(app: ClientApp, root: PathBuf, minimized: bool) -> anyhow::Result<()> {
     let app_for_exit_hook = app.clone();
     let desktop = tauri::Builder::default()
@@ -402,6 +418,8 @@ pub fn run(app: ClientApp, root: PathBuf, minimized: bool) -> anyhow::Result<()>
             client_apply_update,
             client_schedule_update_on_idle,
             client_cancel_scheduled_update,
+            client_setup_macos_local_sign,
+            client_dismiss_macos_local_sign_prompt,
         ])
         .build(tauri::generate_context!())?;
 

@@ -51,6 +51,8 @@ const CLIENT_CSS: &str = include_str!("../../client-ui/style.css");
 pub struct ClientConfig {
     pub server_url: String,
     pub last_username: String,
+    /// macOS 是否已自动弹过一次“创建本机签名证书”提示窗（整个软件生命周期仅自动弹一次）。
+    pub macos_sign_prompted: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -98,6 +100,10 @@ pub struct ClientSnapshot {
     pub peers: Vec<PeerDeviceView>,
     #[serde(default)]
     pub inbound_active_sessions: usize,
+    #[serde(default)]
+    pub macos_local_sign_needed: bool,
+    #[serde(default)]
+    pub macos_local_sign_prompted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update: Option<updater::UpdateStatusView>,
 }
@@ -208,6 +214,8 @@ struct AppInner {
     restart_when_idle: bool,
     /// 连续观测到无活跃连接的起始时间戳（秒），用于 5 秒防抖。
     idle_since_unix: Option<u64>,
+    /// 本机是否已安装并信任 macOS 本地签名证书（非 macOS 恒为 true）。
+    macos_local_sign_installed: bool,
 }
 
 /// 进程启动后的“快速轮询窗口”，窗口内未组网完成时每秒检查一次状态。
@@ -469,6 +477,10 @@ impl ClientApp {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
+        let macos_local_sign_installed = tokio::task::spawn_blocking(updater::has_macos_local_signing_cert)
+            .await
+            .unwrap_or(true);
+
         Ok(Self {
             root,
             explicit_data_dir,
@@ -494,6 +506,7 @@ impl ClientApp {
                 nostate_since: None,
                 restart_when_idle: false,
                 idle_since_unix: None,
+                macos_local_sign_installed,
             })),
             supervisor: Arc::new(Mutex::new(supervisor)),
             sshd: Arc::new(Mutex::new(None)),
@@ -1260,6 +1273,8 @@ impl ClientApp {
             self_device,
             peers,
             inbound_active_sessions,
+            macos_local_sign_needed: cfg!(target_os = "macos") && !guard.macos_local_sign_installed,
+            macos_local_sign_prompted: guard.config.macos_sign_prompted,
             update: if guard.update_status.status == "idle" {
                 None
             } else {
@@ -1474,6 +1489,39 @@ impl ClientApp {
             guard.idle_since_unix = None;
             guard.update_status.scheduled_on_idle = false;
         }
+        Ok(self.snapshot().await)
+    }
+
+    /// 标记 macOS 本地签名首次提示窗已弹出过（持久化写入 config.json，后续升级/重启不再自动弹）。
+    pub async fn dismiss_macos_local_sign_prompt(&self) -> Result<ClientSnapshot, ClientError> {
+        let cfg = {
+            let mut guard = self.inner.write().await;
+            guard.config.macos_sign_prompted = true;
+            guard.config.clone()
+        };
+        let _ = self.save_config(&cfg).await;
+        Ok(self.snapshot().await)
+    }
+
+    /// 创建并信任 macOS 本地代码签名证书，并立即对当前运行的 `.app` 包执行一次重签。
+    pub async fn setup_macos_local_sign(&self) -> Result<ClientSnapshot, ClientError> {
+        let cfg = {
+            let mut guard = self.inner.write().await;
+            guard.config.macos_sign_prompted = true;
+            guard.config.clone()
+        };
+        let _ = self.save_config(&cfg).await;
+
+        let current_exe = std::env::current_exe().map_err(ClientError::internal)?;
+        tokio::task::spawn_blocking(move || updater::setup_macos_local_signing_cert(&current_exe))
+            .await
+            .map_err(ClientError::internal)?
+            .map_err(|err| ClientError::bad_request(err.to_string()))?;
+
+        let installed = tokio::task::spawn_blocking(updater::has_macos_local_signing_cert)
+            .await
+            .unwrap_or(true);
+        self.inner.write().await.macos_local_sign_installed = installed;
         Ok(self.snapshot().await)
     }
 
@@ -2063,6 +2111,18 @@ impl ClientApp {
                 }),
             )
             .route(
+                "/api/macos/local-sign/setup",
+                post(|State(app): State<ClientApp>| async move {
+                    app.setup_macos_local_sign().await.map(Json)
+                }),
+            )
+            .route(
+                "/api/macos/local-sign/dismiss",
+                post(|State(app): State<ClientApp>| async move {
+                    app.dismiss_macos_local_sign_prompt().await.map(Json)
+                }),
+            )
+            .route(
                 "/api/mcp-config",
                 get(|State(app): State<ClientApp>| async move { app.mcp_config().map(Json) }),
             )
@@ -2244,6 +2304,7 @@ mod tests {
             nostate_since: None,
             restart_when_idle: false,
             idle_since_unix: None,
+            macos_local_sign_installed: true,
         };
 
         apply_deleted_device_state(&mut inner, "zack-pc", HashMap::new());

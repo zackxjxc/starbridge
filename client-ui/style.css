@@ -701,6 +701,37 @@ h1, h2, p { margin: 0; }
   gap: 8px;
 }
 .bottom-hint { color: var(--dim); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bottom-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.btn-sign-hint {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid #93c5fd;
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.btn-sign-hint:hover {
+  background: #dbeafe;
+  border-color: #60a5fa;
+}
+@media (prefers-color-scheme: dark) {
+  .btn-sign-hint {
+    background: rgba(37, 99, 235, 0.16);
+    border-color: rgba(96, 165, 250, 0.45);
+    color: #93c5fd;
+  }
+  .btn-sign-hint:hover {
+    background: rgba(37, 99, 235, 0.28);
+  }
+}
 .bottom-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 
 #toast {
