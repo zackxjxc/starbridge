@@ -1047,6 +1047,7 @@ impl ClientApp {
                         server_url.as_deref(),
                         &updater::github_manifest_url(),
                     );
+                    let inner_for_cb = self.inner.clone();
                     match updater::check_and_prepare_update_with_options(
                         &update_http,
                         current_ver,
@@ -1055,6 +1056,19 @@ impl ClientApp {
                         &self.root,
                         &install_dir,
                         can_write,
+                        |ver, src| {
+                            if let Ok(mut guard) = inner_for_cb.try_write() {
+                                if guard.prepared_update.is_none() {
+                                    guard.update_status = updater::UpdateStatusView {
+                                        status: "downloading".into(),
+                                        version: ver.to_string(),
+                                        source: src.to_string(),
+                                        needs_elevation: false,
+                                        error: None,
+                                    };
+                                }
+                            }
+                        },
                     )
                     .await
                     {
@@ -1064,9 +1078,22 @@ impl ClientApp {
                             guard.prepared_update = Some(prepared);
                             guard.update_status = view;
                         }
-                        Ok(None) => {}
+                        Ok(None) => {
+                            let mut guard = self.inner.write().await;
+                            if guard.prepared_update.is_none()
+                                && guard.update_status.status == "downloading"
+                            {
+                                guard.update_status = updater::UpdateStatusView::idle();
+                            }
+                        }
                         Err(err) => {
                             tracing::warn!(error = %err, "后台自动更新检查或下载失败");
+                            let mut guard = self.inner.write().await;
+                            if guard.prepared_update.is_none()
+                                && guard.update_status.status == "downloading"
+                            {
+                                guard.update_status = updater::UpdateStatusView::idle();
+                            }
                         }
                     }
                 }

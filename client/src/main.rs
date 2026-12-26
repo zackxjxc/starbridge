@@ -29,6 +29,9 @@ struct Args {
     /// Internal elevated updater helper: target installation directory.
     #[arg(long, hide = true)]
     apply_update_to: Option<PathBuf>,
+    /// Internal updater relaunch helper: wait for previous process PID to exit before locking data dir.
+    #[arg(long, hide = true)]
+    wait_pid: Option<u32>,
 }
 
 fn main() {
@@ -47,6 +50,12 @@ fn run() -> anyhow::Result<()> {
     if let (Some(from), Some(to)) = (&args.apply_update_from, &args.apply_update_to) {
         starbridge_client::updater::apply_staged_update(from, to)?;
         return Ok(());
+    }
+    if let Some(prev_pid) = args.wait_pid {
+        starbridge_client::updater::wait_for_process_exit(
+            prev_pid,
+            std::time::Duration::from_secs(15),
+        );
     }
     let headless = args.headless || !cfg!(feature = "desktop");
     let explicit_dir = match &args.data_dir {

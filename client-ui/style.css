@@ -247,6 +247,26 @@ h1, h2, p { margin: 0; }
   color: #fff;
 }
 .btn-update:hover:not(:disabled) { background: #1d4ed8; border-color: #1d4ed8; }
+.btn-updating {
+  background: var(--soft);
+  border-color: var(--line);
+  color: var(--dim);
+  opacity: 0.92;
+}
+.btn-updating:disabled { opacity: 0.92; cursor: default; }
+.update-spinner {
+  width: 11px;
+  height: 11px;
+  border: 1.8px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  display: inline-block;
+  animation: sb-spin 0.85s linear infinite;
+  flex-shrink: 0;
+}
+@keyframes sb-spin {
+  to { transform: rotate(360deg); }
+}
 .btn-danger { color: var(--bad); border-color: var(--bad-bg); background: var(--bad-bg); }
 .btn-sm { min-height: 28px; padding: 3px 9px; font-size: 12px; }
 

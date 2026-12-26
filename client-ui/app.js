@@ -343,15 +343,16 @@
         </div>`
       : '';
 
-    const upd = s.update && (s.update.status === 'ready_to_restart' || s.update.status === 'needs_elevation')
-      ? s.update
-      : null;
-    const updateBtnTitle = upd
-      ? (upd.needs_elevation ? t('点击授权管理员权限并升级到新版本') : t('新版本已在后台就绪，点击重启生效'))
-      : '';
-    const updateBtnHtml = upd
-      ? `<button type="button" class="btn btn-sm btn-update" data-action="apply-update" ${ui.updating ? 'disabled' : ''} title="${esc(updateBtnTitle)}">${esc(ui.updating ? t('升级中…') : t('升级 v{0}', upd.version))}</button>`
-      : '';
+    const upd = s.update;
+    let updateBtnHtml = '';
+    if (upd && upd.status === 'downloading') {
+      updateBtnHtml = `<button type="button" class="btn btn-sm btn-updating" disabled title="${esc(t('正在后台下载 v{0} 更新包', upd.version))}"><span class="update-spinner" aria-hidden="true"></span><span>${esc(t('升级包下载中'))}</span></button>`;
+    } else if (upd && (upd.status === 'ready_to_restart' || upd.status === 'needs_elevation')) {
+      const updateBtnTitle = upd.needs_elevation
+        ? t('点击授权管理员权限并升级到新版本')
+        : t('新版本已在后台就绪，点击重启生效');
+      updateBtnHtml = `<button type="button" class="btn btn-sm btn-update" data-action="apply-update" ${ui.updating ? 'disabled' : ''} title="${esc(updateBtnTitle)}">${esc(ui.updating ? t('升级中…') : t('升级 v{0}', upd.version))}</button>`;
+    }
 
     return `<main class="main-page">
       <section class="self-bar">

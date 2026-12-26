@@ -397,10 +397,11 @@ pub fn build_manifest_sources(
 
 /// 双源检查并准备更新（供后台定时任务与单测共用）：
 /// - 依次尝试 `sources`（任一源连通且版本严格大于 `current_version` 即启动下载与校验）；
+/// - `on_downloading` 在开始下载某版本时回调（供 UI 展示「升级包下载中…」）；
 /// - 若 `can_write_install` 为真，直接静默原地预替换并返回 `needs_elevation = false`；
 /// - 否则保留解压后的 staging 目录并返回 `needs_elevation = true`。
 #[allow(clippy::too_many_arguments)]
-pub async fn check_and_prepare_update_with_options(
+pub async fn check_and_prepare_update_with_options<F>(
     http: &reqwest::Client,
     current_version: &str,
     platform_key: &str,
@@ -408,7 +409,11 @@ pub async fn check_and_prepare_update_with_options(
     data_root: &Path,
     install_dir: &Path,
     can_write_install: bool,
-) -> anyhow::Result<Option<PreparedUpdate>> {
+    mut on_downloading: F,
+) -> anyhow::Result<Option<PreparedUpdate>>
+where
+    F: FnMut(&str, &str),
+{
     let mut candidates: Vec<(String, String, UpdateManifest, UpdateAsset)> = Vec::new();
     let mut last_err: Option<anyhow::Error> = None;
 
@@ -469,6 +474,7 @@ pub async fn check_and_prepare_update_with_options(
     let mut download_err: Option<anyhow::Error> = None;
     for (source_name, manifest_url, manifest, asset) in candidates {
         let download_url = resolve_download_url(&manifest_url, &asset.url);
+        on_downloading(&manifest.version, &source_name);
         tracing::info!(
             source = %source_name,
             version = %manifest.version,
@@ -591,8 +597,48 @@ pub fn run_elevated_apply(
     }
 }
 
-/// 以当前普通用户权限拉起新版客户端。
+/// 等待旧客户端进程彻底退出（避免重启升级时新版抢占数据目录互斥锁与 2222 端口）。
+pub fn wait_for_process_exit(pid: u32, max_wait: std::time::Duration) {
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> *mut std::ffi::c_void;
+            fn WaitForSingleObject(hHandle: *mut std::ffi::c_void, dwMilliseconds: u32) -> u32;
+            fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
+        }
+        let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+        if !handle.is_null() {
+            let ms = max_wait.as_millis().min(u32::MAX as u128) as u32;
+            unsafe {
+                WaitForSingleObject(handle, ms);
+                CloseHandle(handle);
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        let deadline = std::time::Instant::now() + max_wait;
+        while std::time::Instant::now() < deadline {
+            let alive = unsafe { kill(pid as i32, 0) } == 0;
+            if !alive {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+}
+
+/// 以当前普通用户权限拉起新版客户端，并传入当前 PID 让新版等待旧进程释放数据目录锁。
 pub fn relaunch_updated_app(current_exe: &Path, install_dir: &Path) -> anyhow::Result<()> {
+    let my_pid = std::process::id().to_string();
     #[cfg(target_os = "macos")]
     {
         let _ = current_exe;
@@ -602,13 +648,21 @@ pub fn relaunch_updated_app(current_exe: &Path, install_dir: &Path) -> anyhow::R
             .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
         {
             std::process::Command::new("open")
-                .args(["-n", &install_dir.to_string_lossy()])
+                .args([
+                    "-n",
+                    &install_dir.to_string_lossy(),
+                    "--args",
+                    "--wait-pid",
+                    &my_pid,
+                ])
                 .spawn()?;
             return Ok(());
         }
     }
     let _ = install_dir;
-    std::process::Command::new(current_exe).spawn()?;
+    std::process::Command::new(current_exe)
+        .args(["--wait-pid", &my_pid])
+        .spawn()?;
     Ok(())
 }
 
@@ -868,6 +922,7 @@ mod tests {
         ];
 
         // 1) 有写权限场景：原地预替换，跳过未变化的 tailscaled.exe，旧 client 改名为 .old.*
+        let mut saw_downloading = false;
         let prepared = check_and_prepare_update_with_options(
             &http,
             "0.3.4",
@@ -876,10 +931,16 @@ mod tests {
             &data_root,
             &install_dir,
             true,
+            |ver, src| {
+                if ver == "0.3.5" && src == "github" {
+                    saw_downloading = true;
+                }
+            },
         )
         .await
         .unwrap()
         .expect("should prepare update");
+        assert!(saw_downloading);
 
         assert_eq!(prepared.version, "0.3.5");
         assert_eq!(prepared.source, "github");
@@ -923,6 +984,7 @@ mod tests {
             &data_root,
             &ro_install,
             false,
+            |_, _| {},
         )
         .await
         .unwrap()
@@ -986,6 +1048,7 @@ mod tests {
             &data_root,
             &install_dir,
             true,
+            |_, _| {},
         )
         .await
         .unwrap_err();
@@ -995,5 +1058,13 @@ mod tests {
             b"old-v0.3.4"
         );
         let _ = fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn wait_for_process_exit_returns_immediately_for_nonexistent_pid() {
+        let start = std::time::Instant::now();
+        wait_for_process_exit(0, std::time::Duration::from_secs(2));
+        wait_for_process_exit(std::process::id(), std::time::Duration::from_secs(2));
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
     }
 }

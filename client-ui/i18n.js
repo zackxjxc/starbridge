@@ -55,6 +55,8 @@
     '测速中…': 'Pinging…',
     '升级 v{0}': 'Update v{0}',
     '升级中…': 'Updating…',
+    '升级包下载中': 'Downloading update',
+    '正在后台下载 v{0} 更新包': 'Downloading v{0} update in background',
     '新版本已在后台就绪，点击重启生效': 'Update ready in background; click to restart',
     '点击授权管理员权限并升级到新版本': 'Click to grant admin permission and install update',
     '已完成路径与延迟探测': 'Path & latency updated',
