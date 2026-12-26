@@ -27,8 +27,27 @@ pub struct UpdateStatusView {
     /// `"server"` | `"github"` | `""`
     pub source: String,
     pub needs_elevation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloaded_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_bps: Option<u64>,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+/// 下载过程中的实时进度快照（供回调更新前端状态）。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DownloadProgress {
+    pub version: String,
+    pub source: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub progress: Option<u8>,
+    pub speed_bps: Option<u64>,
 }
 
 impl UpdateStatusView {
@@ -38,6 +57,10 @@ impl UpdateStatusView {
             version: String::new(),
             source: String::new(),
             needs_elevation: false,
+            progress: None,
+            downloaded_bytes: None,
+            total_bytes: None,
+            speed_bps: None,
             error: None,
         }
     }
@@ -64,6 +87,10 @@ impl PreparedUpdate {
             version: self.version.clone(),
             source: self.source.clone(),
             needs_elevation: self.needs_elevation,
+            progress: None,
+            downloaded_bytes: None,
+            total_bytes: None,
+            speed_bps: None,
             error: None,
         }
     }
@@ -397,7 +424,7 @@ pub fn build_manifest_sources(
 
 /// 双源检查并准备更新（供后台定时任务与单测共用）：
 /// - 依次尝试 `sources`（任一源连通且版本严格大于 `current_version` 即启动下载与校验）；
-/// - `on_downloading` 在开始下载某版本时回调（供 UI 展示「升级包下载中…」）；
+/// - `on_progress` 在下载开始及分块接收时回调（供 UI 展示实时进度条、百分比与悬浮下载速度）；
 /// - 若 `can_write_install` 为真，直接静默原地预替换并返回 `needs_elevation = false`；
 /// - 否则保留解压后的 staging 目录并返回 `needs_elevation = true`。
 #[allow(clippy::too_many_arguments)]
@@ -409,10 +436,10 @@ pub async fn check_and_prepare_update_with_options<F>(
     data_root: &Path,
     install_dir: &Path,
     can_write_install: bool,
-    mut on_downloading: F,
+    mut on_progress: F,
 ) -> anyhow::Result<Option<PreparedUpdate>>
 where
-    F: FnMut(&str, &str),
+    F: FnMut(DownloadProgress),
 {
     let mut candidates: Vec<(String, String, UpdateManifest, UpdateAsset)> = Vec::new();
     let mut last_err: Option<anyhow::Error> = None;
@@ -474,14 +501,22 @@ where
     let mut download_err: Option<anyhow::Error> = None;
     for (source_name, manifest_url, manifest, asset) in candidates {
         let download_url = resolve_download_url(&manifest_url, &asset.url);
-        on_downloading(&manifest.version, &source_name);
+        let expected_total = (asset.size > 0).then_some(asset.size);
+        on_progress(DownloadProgress {
+            version: manifest.version.clone(),
+            source: source_name.clone(),
+            downloaded_bytes: 0,
+            total_bytes: expected_total,
+            progress: expected_total.map(|_| 0),
+            speed_bps: None,
+        });
         tracing::info!(
             source = %source_name,
             version = %manifest.version,
             url = %download_url,
             "发现新版本，开始后台静默下载更新包"
         );
-        let resp = match http.get(&download_url).send().await {
+        let mut resp = match http.get(&download_url).send().await {
             Ok(r) if r.status().is_success() => r,
             Ok(r) => {
                 let err = anyhow::anyhow!(
@@ -499,15 +534,76 @@ where
                 continue;
             }
         };
-        let bytes = match resp.bytes().await {
-            Ok(b) => b,
-            Err(err) => {
-                let err = anyhow::anyhow!("读取更新包字节流失败: {err}");
-                tracing::warn!(source = %source_name, url = %download_url, error = %err, "读取更新包中断，将尝试备用源");
-                download_err = Some(err);
-                continue;
+        let total_bytes = resp.content_length().or(expected_total);
+        let mut bytes = Vec::with_capacity(
+            total_bytes
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(0)
+                .min(64 * 1024 * 1024),
+        );
+        let started_at = std::time::Instant::now();
+        let mut last_report_at = started_at;
+        let mut last_reported_pct: Option<u8> = Some(0);
+        let mut stream_failed = false;
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    bytes.extend_from_slice(&chunk);
+                    let now_inst = std::time::Instant::now();
+                    let downloaded = bytes.len() as u64;
+                    let pct = total_bytes.filter(|&t| t > 0).map(|t| {
+                        ((downloaded.saturating_mul(100)) / t).min(99) as u8
+                    });
+                    if now_inst.duration_since(last_report_at) >= std::time::Duration::from_millis(300)
+                        || pct != last_reported_pct
+                    {
+                        let elapsed = now_inst.duration_since(started_at).as_secs_f64();
+                        let speed = if elapsed >= 0.1 {
+                            Some((downloaded as f64 / elapsed) as u64)
+                        } else {
+                            None
+                        };
+                        on_progress(DownloadProgress {
+                            version: manifest.version.clone(),
+                            source: source_name.clone(),
+                            downloaded_bytes: downloaded,
+                            total_bytes,
+                            progress: pct,
+                            speed_bps: speed,
+                        });
+                        last_report_at = now_inst;
+                        last_reported_pct = pct;
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    let err = anyhow::anyhow!("读取更新包字节流失败: {err}");
+                    tracing::warn!(source = %source_name, url = %download_url, error = %err, "读取更新包中断，将尝试备用源");
+                    download_err = Some(err);
+                    stream_failed = true;
+                    break;
+                }
             }
-        };
+        }
+        if stream_failed {
+            continue;
+        }
+        if let Some(t) = total_bytes {
+            let elapsed = started_at.elapsed().as_secs_f64();
+            let speed = if elapsed >= 0.05 {
+                Some((bytes.len() as f64 / elapsed) as u64)
+            } else {
+                None
+            };
+            on_progress(DownloadProgress {
+                version: manifest.version.clone(),
+                source: source_name.clone(),
+                downloaded_bytes: bytes.len() as u64,
+                total_bytes: Some(t),
+                progress: Some(100),
+                speed_bps: speed,
+            });
+        }
         let actual_sha = sha256_bytes(&bytes);
         if !asset.sha256.is_empty() && !actual_sha.eq_ignore_ascii_case(&asset.sha256) {
             tracing::warn!(
@@ -923,6 +1019,7 @@ mod tests {
 
         // 1) 有写权限场景：原地预替换，跳过未变化的 tailscaled.exe，旧 client 改名为 .old.*
         let mut saw_downloading = false;
+        let mut saw_progress_100 = false;
         let prepared = check_and_prepare_update_with_options(
             &http,
             "0.3.4",
@@ -931,9 +1028,12 @@ mod tests {
             &data_root,
             &install_dir,
             true,
-            |ver, src| {
-                if ver == "0.3.5" && src == "github" {
+            |prog| {
+                if prog.version == "0.3.5" && prog.source == "github" {
                     saw_downloading = true;
+                    if prog.progress == Some(100) {
+                        saw_progress_100 = true;
+                    }
                 }
             },
         )
@@ -941,6 +1041,7 @@ mod tests {
         .unwrap()
         .expect("should prepare update");
         assert!(saw_downloading);
+        assert!(saw_progress_100);
 
         assert_eq!(prepared.version, "0.3.5");
         assert_eq!(prepared.source, "github");
@@ -984,7 +1085,7 @@ mod tests {
             &data_root,
             &ro_install,
             false,
-            |_, _| {},
+            |_| {},
         )
         .await
         .unwrap()
@@ -1048,7 +1149,7 @@ mod tests {
             &data_root,
             &install_dir,
             true,
-            |_, _| {},
+            |_| {},
         )
         .await
         .unwrap_err();

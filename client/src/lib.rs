@@ -1056,14 +1056,18 @@ impl ClientApp {
                         &self.root,
                         &install_dir,
                         can_write,
-                        |ver, src| {
+                        |prog| {
                             if let Ok(mut guard) = inner_for_cb.try_write() {
                                 if guard.prepared_update.is_none() {
                                     guard.update_status = updater::UpdateStatusView {
                                         status: "downloading".into(),
-                                        version: ver.to_string(),
-                                        source: src.to_string(),
+                                        version: prog.version,
+                                        source: prog.source,
                                         needs_elevation: false,
+                                        progress: prog.progress,
+                                        downloaded_bytes: Some(prog.downloaded_bytes),
+                                        total_bytes: prog.total_bytes,
+                                        speed_bps: prog.speed_bps,
                                         error: None,
                                     };
                                 }

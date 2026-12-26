@@ -248,24 +248,36 @@ h1, h2, p { margin: 0; }
 }
 .btn-update:hover:not(:disabled) { background: #1d4ed8; border-color: #1d4ed8; }
 .btn-updating {
-  background: var(--soft);
-  border-color: var(--line);
-  color: var(--dim);
-  opacity: 0.92;
+  position: relative;
+  overflow: hidden;
+  background: #eff6ff;
+  border-color: #93c5fd;
+  color: #1d4ed8;
 }
-.btn-updating:disabled { opacity: 0.92; cursor: default; }
-.update-spinner {
-  width: 11px;
-  height: 11px;
-  border: 1.8px solid currentColor;
-  border-right-color: transparent;
-  border-radius: 50%;
-  display: inline-block;
-  animation: sb-spin 0.85s linear infinite;
-  flex-shrink: 0;
+.btn-updating::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: var(--dl-progress, 0%);
+  background: #bfdbfe;
+  transition: width 0.35s ease;
+  pointer-events: none;
 }
-@keyframes sb-spin {
-  to { transform: rotate(360deg); }
+.btn-updating-label {
+  position: relative;
+  z-index: 1;
+  font-variant-numeric: tabular-nums;
+}
+.btn-updating:disabled { opacity: 1; cursor: default; }
+@media (prefers-color-scheme: dark) {
+  .btn-updating {
+    background: rgba(37, 99, 235, 0.14);
+    border-color: rgba(96, 165, 250, 0.45);
+    color: #93c5fd;
+  }
+  .btn-updating::before {
+    background: rgba(59, 130, 246, 0.34);
+  }
 }
 .btn-danger { color: var(--bad); border-color: var(--bad-bg); background: var(--bad-bg); }
 .btn-sm { min-height: 28px; padding: 3px 9px; font-size: 12px; }

@@ -262,6 +262,30 @@
     </form>`;
   }
 
+  function formatSizeMB(bytes) {
+    if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '';
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+
+  function formatSpeed(bps) {
+    if (typeof bps !== 'number' || !Number.isFinite(bps) || bps <= 0) return '';
+    if (bps >= 1024 * 1024) return `${(bps / (1024 * 1024)).toFixed(1)} MB/s`;
+    if (bps >= 1024) return `${Math.round(bps / 1024)} KB/s`;
+    return `${Math.round(bps)} B/s`;
+  }
+
+  function formatDownloadTooltip(upd) {
+    const parts = [t('正在后台下载 v{0} 更新包', upd.version)];
+    if (typeof upd.downloaded_bytes === 'number' && typeof upd.total_bytes === 'number' && upd.total_bytes > 0) {
+      parts.push(`${formatSizeMB(upd.downloaded_bytes)} / ${formatSizeMB(upd.total_bytes)}`);
+    } else if (typeof upd.downloaded_bytes === 'number' && upd.downloaded_bytes > 0) {
+      parts.push(formatSizeMB(upd.downloaded_bytes));
+    }
+    const speed = formatSpeed(upd.speed_bps);
+    if (speed) parts.push(speed);
+    return parts.join(' · ');
+  }
+
   function renderMainPage() {
     const s = ui.state;
     const selfDev = s.self_device;
@@ -304,8 +328,8 @@
                 </label>
               </div>
               <div class="peer-buttons">
-                <button type="button" class="btn btn-sm" data-action="edit-peer" data-peer="${esc(peer.peer_name)}" title="${esc(t('编辑'))}" aria-label="${esc(t('编辑'))}">&#9998; ${esc(t('编辑'))}</button>
-                <button type="button" class="btn btn-sm" data-action="copy-ssh" data-peer="${esc(peer.peer_name)}" title="${esc(t('复制 SSH 命令'))}" aria-label="${esc(t('复制 SSH 命令'))}">${esc(t('复制 SSH 命令'))}</button>
+                <button type="button" class="btn btn-sm" data-action="edit-peer" data-peer="${esc(peer.peer_name)}" aria-label="${esc(t('编辑'))}">&#9998; ${esc(t('编辑'))}</button>
+                <button type="button" class="btn btn-sm" data-action="copy-ssh" data-peer="${esc(peer.peer_name)}" aria-label="${esc(t('复制 SSH 命令'))}">${esc(t('复制 SSH 命令'))}</button>
                 <button type="button" class="btn btn-sm btn-primary" data-action="open-ssh" data-peer="${esc(peer.peer_name)}" ${peer.online ? '' : 'disabled'}>${esc(t('打开 SSH'))}</button>
               </div>
             </div>
@@ -346,7 +370,11 @@
     const upd = s.update;
     let updateBtnHtml = '';
     if (upd && upd.status === 'downloading') {
-      updateBtnHtml = `<button type="button" class="btn btn-sm btn-updating" disabled title="${esc(t('正在后台下载 v{0} 更新包', upd.version))}"><span class="update-spinner" aria-hidden="true"></span><span>${esc(t('升级包下载中'))}</span></button>`;
+      const hasPct = typeof upd.progress === 'number' && Number.isFinite(upd.progress);
+      const pct = hasPct ? Math.max(0, Math.min(100, Math.round(upd.progress))) : 0;
+      const label = hasPct ? t('下载中 {0}%', pct) : t('升级包下载中');
+      const tip = formatDownloadTooltip(upd);
+      updateBtnHtml = `<button type="button" class="btn btn-sm btn-updating" disabled style="--dl-progress:${pct}%" title="${esc(tip)}"><span class="btn-updating-label">${esc(label)}</span></button>`;
     } else if (upd && (upd.status === 'ready_to_restart' || upd.status === 'needs_elevation')) {
       const updateBtnTitle = upd.needs_elevation
         ? t('点击授权管理员权限并升级到新版本')
@@ -364,7 +392,7 @@
             ${updateBtnHtml}
             <button type="button" class="btn btn-sm" data-action="ping-peers" ${(!hasOnlinePeers || ui.pinging) ? 'disabled' : ''}>${esc(ui.pinging ? t('测速中…') : t('测速刷新'))}</button>
             <div class="gear-wrap">
-              <button type="button" class="btn btn-sm btn-settings ${ui.settingsOpen ? 'open' : ''}" data-action="toggle-settings" aria-haspopup="menu" aria-expanded="${ui.settingsOpen ? 'true' : 'false'}" title="${esc(t('设置'))}"><span>&#9881;</span><span>${esc(t('设置'))}</span></button>
+              <button type="button" class="btn btn-sm btn-settings ${ui.settingsOpen ? 'open' : ''}" data-action="toggle-settings" aria-haspopup="menu" aria-expanded="${ui.settingsOpen ? 'true' : 'false'}"><span>&#9881;</span><span>${esc(t('设置'))}</span></button>
               ${settingsMenuHtml}
             </div>
           </div>
@@ -826,8 +854,14 @@
       ui.errorSource = i18n.source(err.message);
       render();
     }
+    let pollTicks = 0;
     setInterval(() => {
-      if (document.visibilityState !== 'hidden') refreshState();
-    }, 3000);
+      if (document.visibilityState === 'hidden') return;
+      pollTicks += 1;
+      const isDownloading = Boolean(ui.state && ui.state.update && ui.state.update.status === 'downloading');
+      if (isDownloading || pollTicks % 3 === 0) {
+        refreshState();
+      }
+    }, 1000);
   })();
 })();
