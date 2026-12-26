@@ -241,6 +241,12 @@ h1, h2, p { margin: 0; }
   color: var(--on);
 }
 .btn-primary:hover:not(:disabled) { background: var(--main-hover); border-color: var(--main-hover); }
+.btn-update {
+  background: #2563eb;
+  border-color: #2563eb;
+  color: #fff;
+}
+.btn-update:hover:not(:disabled) { background: #1d4ed8; border-color: #1d4ed8; }
 .btn-danger { color: var(--bad); border-color: var(--bad-bg); background: var(--bad-bg); }
 .btn-sm { min-height: 28px; padding: 3px 9px; font-size: 12px; }
 

@@ -7,6 +7,29 @@ use uuid::Uuid;
 
 pub const EMBEDDED_SSH_PORT: u16 = 2222;
 pub const EMBEDDED_SSH_USER: &str = "starbridge";
+pub const DEFAULT_GITHUB_UPDATE_MANIFEST_URL: &str =
+    "https://github.com/zackxjxc/starbridge/releases/latest/download/latest.json";
+
+/// 解析三段语义化版本号（允许可选前缀 `v`），用于严格比较新旧版本。
+pub fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().strip_prefix('v').or_else(|| raw.trim().strip_prefix('V')).unwrap_or(raw.trim());
+    let mut parts = trimmed.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// 仅当 `candidate` 严格大于 `current` 时返回 `true`，杜绝降级或同版本循环更新。
+pub fn is_newer_version(current: &str, candidate: &str) -> bool {
+    match (parse_semver_triple(current), parse_semver_triple(candidate)) {
+        (Some(cur), Some(next)) => next > cur,
+        _ => false,
+    }
+}
 
 pub fn now_unix() -> u64 {
     SystemTime::now()
@@ -128,6 +151,26 @@ pub struct DeviceProfilesResponse {
     pub profiles: HashMap<String, DeviceProfile>,
 }
 
+/// 单个平台的发布包元数据（供客户端自动更新下载与 SHA-256 校验）。
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct UpdateAsset {
+    pub filename: String,
+    pub sha256: String,
+    pub size: u64,
+    pub url: String,
+}
+
+/// 客户端自动更新清单（发布流水线生成 `latest.json`，由 GitHub Releases 与自建服务端双源提供）。
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct UpdateManifest {
+    pub version: String,
+    #[serde(default)]
+    pub published_at: String,
+    #[serde(default)]
+    pub notes: String,
+    pub platforms: HashMap<String, UpdateAsset>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,5 +235,33 @@ mod tests {
 
         let logout_req: AuthLogoutRequest = serde_json::from_str("{}").unwrap();
         assert_eq!(logout_req, AuthLogoutRequest {});
+    }
+
+    #[test]
+    fn semver_comparison_and_update_manifest_round_trip() {
+        assert!(is_newer_version("0.3.4", "0.3.5"));
+        assert!(is_newer_version("v0.3.4", "v0.4.0"));
+        assert!(is_newer_version("0.3.9", "0.3.10"));
+        assert!(!is_newer_version("0.3.4", "0.3.4"));
+        assert!(!is_newer_version("0.3.5", "0.3.4"));
+        assert!(!is_newer_version("0.3.4", "invalid"));
+
+        let manifest = UpdateManifest {
+            version: "0.3.5".into(),
+            published_at: "2026-12-26T00:00:00Z".into(),
+            notes: "自动更新支持".into(),
+            platforms: HashMap::from([(
+                "windows-x86_64".into(),
+                UpdateAsset {
+                    filename: "StarBridge-client-0.3.5-windows-x86_64.zip".into(),
+                    sha256: "a".repeat(64),
+                    size: 12345,
+                    url: "https://example.com/app.zip".into(),
+                },
+            )]),
+        };
+        let encoded = serde_json::to_string(&manifest).unwrap();
+        let decoded: UpdateManifest = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, manifest);
     }
 }

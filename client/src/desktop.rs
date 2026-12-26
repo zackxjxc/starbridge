@@ -347,6 +347,16 @@ fn client_open_logs_dir(app: tauri::State<'_, ClientApp>) -> Result<(), String> 
     app.open_logs_dir().map_err(|e| e.message)
 }
 
+#[tauri::command]
+async fn client_apply_update(
+    handle: tauri::AppHandle,
+    app: tauri::State<'_, ClientApp>,
+) -> Result<(), String> {
+    app.apply_prepared_update().await.map_err(|e| e.message)?;
+    request_exit(&handle);
+    Ok(())
+}
+
 pub fn run(app: ClientApp, root: PathBuf, minimized: bool) -> anyhow::Result<()> {
     let desktop = tauri::Builder::default()
         .manage(app)
@@ -374,6 +384,7 @@ pub fn run(app: ClientApp, root: PathBuf, minimized: bool) -> anyhow::Result<()>
             client_ssh_command,
             client_mcp_config,
             client_open_logs_dir,
+            client_apply_update,
         ])
         .build(tauri::generate_context!())?;
 

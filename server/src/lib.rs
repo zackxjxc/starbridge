@@ -15,9 +15,10 @@ use headscale::{HeadscaleClient, HeadscaleError, derive_hs_user_name, sha256_hex
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use starbridge_protocol::{
-    AuthLogoutRequest, AuthLogoutResponse, AuthRequest, AuthResponse, DeviceProfile,
-    DeviceProfileUpdateRequest, DeviceProfilesResponse, ErrorResponse, HealthResponse,
-    TailscaleBootstrapRequest, TailscaleBootstrapResponse, new_token, now_unix,
+    AuthLogoutRequest, AuthLogoutResponse, AuthRequest, AuthResponse,
+    DEFAULT_GITHUB_UPDATE_MANIFEST_URL, DeviceProfile, DeviceProfileUpdateRequest,
+    DeviceProfilesResponse, ErrorResponse, HealthResponse, TailscaleBootstrapRequest,
+    TailscaleBootstrapResponse, UpdateManifest, new_token, now_unix,
 };
 use std::{
     collections::HashMap,
@@ -27,6 +28,13 @@ use std::{
 use tokio::sync::{Mutex, RwLock};
 
 const SESSION_TTL_SECS: u64 = 90 * 86_400;
+const UPDATE_MANIFEST_CACHE_TTL_SECS: u64 = 600;
+
+#[derive(Clone, Debug)]
+struct CachedUpdateManifest {
+    manifest: UpdateManifest,
+    fetched_at: u64,
+}
 
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
@@ -80,6 +88,10 @@ pub struct AppState {
     headscale: HeadscaleClient,
     state: Arc<RwLock<PersistedState>>,
     persist_lock: Arc<Mutex<()>>,
+    update_http: reqwest::Client,
+    update_manifest_url: Arc<String>,
+    update_cache: Arc<RwLock<Option<CachedUpdateManifest>>>,
+    update_download_lock: Arc<Mutex<()>>,
 }
 
 #[derive(Debug)]
@@ -142,12 +154,32 @@ impl From<HeadscaleError> for ApiError {
 impl AppState {
     pub fn new(config: ServerConfig) -> Self {
         let headscale = HeadscaleClient::new(&config.headscale_api_url, &config.headscale_api_key);
+        let update_manifest_url = std::env::var("STARBRIDGE_UPDATE_MANIFEST_URL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_GITHUB_UPDATE_MANIFEST_URL.to_string());
+        let update_http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(120))
+            .user_agent(format!("starbridge-server/{}", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             config: Arc::new(config),
             headscale,
             state: Arc::new(RwLock::new(PersistedState::default())),
             persist_lock: Arc::new(Mutex::new(())),
+            update_http,
+            update_manifest_url: Arc::new(update_manifest_url),
+            update_cache: Arc::new(RwLock::new(None)),
+            update_download_lock: Arc::new(Mutex::new(())),
         }
+    }
+
+    pub fn with_update_manifest_url(mut self, url: impl Into<String>) -> Self {
+        self.update_manifest_url = Arc::new(url.into());
+        self
     }
 
     pub async fn load(config: ServerConfig) -> anyhow::Result<Self> {
@@ -775,6 +807,135 @@ async fn delete_device(
     Ok(Json(DeviceProfilesResponse { profiles }))
 }
 
+async fn fetch_cached_update_manifest(state: &AppState) -> Result<UpdateManifest, ApiError> {
+    let now = now_unix();
+    if let Some(cached) = state.update_cache.read().await.as_ref() {
+        if now.saturating_sub(cached.fetched_at) < UPDATE_MANIFEST_CACHE_TTL_SECS {
+            return Ok(cached.manifest.clone());
+        }
+    }
+    let resp = state
+        .update_http
+        .get(state.update_manifest_url.as_str())
+        .send()
+        .await
+        .map_err(|err| ApiError::bad_gateway(format!("拉取上游更新清单失败: {err}")))?;
+    if !resp.status().is_success() {
+        return Err(ApiError::bad_gateway(format!(
+            "上游更新清单返回异常状态: {}",
+            resp.status()
+        )));
+    }
+    let manifest: UpdateManifest = resp
+        .json()
+        .await
+        .map_err(|err| ApiError::bad_gateway(format!("解析上游更新清单失败: {err}")))?;
+    *state.update_cache.write().await = Some(CachedUpdateManifest {
+        manifest: manifest.clone(),
+        fetched_at: now,
+    });
+    Ok(manifest)
+}
+
+async fn get_latest_update_manifest(
+    State(state): State<AppState>,
+) -> Result<Json<UpdateManifest>, ApiError> {
+    let mut manifest = fetch_cached_update_manifest(&state).await?;
+    // 将各平台下载地址改写为服务端中转路径，客户端自动拼接当前 server_url 即可走海外服务器加速下载。
+    for asset in manifest.platforms.values_mut() {
+        asset.url = format!("/api/v1/updates/download/{}", asset.filename);
+    }
+    Ok(Json(manifest))
+}
+
+async fn download_update_asset(
+    State(state): State<AppState>,
+    Path(filename): Path<String>,
+) -> Result<Response, ApiError> {
+    let filename = filename.trim();
+    if filename.is_empty()
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains("..")
+    {
+        return Err(ApiError::bad_request("无效的更新包文件名"));
+    }
+    let manifest = fetch_cached_update_manifest(&state).await?;
+    let asset = manifest
+        .platforms
+        .values()
+        .find(|a| a.filename == filename)
+        .cloned()
+        .ok_or_else(|| ApiError::not_found("未找到对应的更新包"))?;
+
+    let cache_dir = state
+        .config
+        .data_dir
+        .join("update-cache")
+        .join(&manifest.version);
+    let cache_path = cache_dir.join(&asset.filename);
+
+    let bytes = if cache_path.is_file() {
+        tokio::fs::read(&cache_path)
+            .await
+            .map_err(ApiError::internal)?
+    } else {
+        let _guard = state.update_download_lock.lock().await;
+        if cache_path.is_file() {
+            tokio::fs::read(&cache_path)
+                .await
+                .map_err(ApiError::internal)?
+        } else {
+            let resp = state
+                .update_http
+                .get(&asset.url)
+                .send()
+                .await
+                .map_err(|err| ApiError::bad_gateway(format!("从上游拉取更新包失败: {err}")))?;
+            if !resp.status().is_success() {
+                return Err(ApiError::bad_gateway(format!(
+                    "上游更新包返回异常状态: {}",
+                    resp.status()
+                )));
+            }
+            let downloaded = resp
+                .bytes()
+                .await
+                .map_err(|err| ApiError::bad_gateway(format!("读取上游更新包失败: {err}")))?;
+            let actual_sha = {
+                use sha2::{Digest, Sha256};
+                let digest = Sha256::digest(&downloaded);
+                digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            };
+            if !asset.sha256.is_empty() && !actual_sha.eq_ignore_ascii_case(&asset.sha256) {
+                return Err(ApiError::bad_gateway(
+                    "上游更新包 SHA-256 校验失败，已拒绝缓存",
+                ));
+            }
+            tokio::fs::create_dir_all(&cache_dir)
+                .await
+                .map_err(ApiError::internal)?;
+            let tmp_path = cache_dir.join(format!("{}.downloading", asset.filename));
+            tokio::fs::write(&tmp_path, &downloaded)
+                .await
+                .map_err(ApiError::internal)?;
+            tokio::fs::rename(&tmp_path, &cache_path)
+                .await
+                .map_err(ApiError::internal)?;
+            downloaded.to_vec()
+        }
+    };
+
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
 pub fn app(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(health))
@@ -785,6 +946,8 @@ pub fn app(state: AppState) -> Router {
         .route("/api/v1/devices/profiles", get(get_device_profiles))
         .route("/api/v1/devices/profiles/{peer_name}", put(update_device_profile))
         .route("/api/v1/devices/{peer_name}", delete(delete_device))
+        .route("/api/v1/updates/latest.json", get(get_latest_update_manifest))
+        .route("/api/v1/updates/download/{filename}", get(download_update_asset))
         .with_state(state)
 }
 
@@ -1319,6 +1482,115 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(after_logout.status(), StatusCode::UNAUTHORIZED);
+
+        let _ = tokio::fs::remove_dir_all(temp).await;
+    }
+
+    #[tokio::test]
+    async fn update_proxy_caches_manifest_and_validates_downloads() {
+        let payload = b"fake-starbridge-release-zip-bytes".to_vec();
+        let payload_sha = {
+            use sha2::{Digest, Sha256};
+            Sha256::digest(&payload)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_base = format!("http://{}", upstream_listener.local_addr().unwrap());
+        let manifest = UpdateManifest {
+            version: "0.3.5".into(),
+            published_at: "2026-12-26T00:00:00Z".into(),
+            notes: "auto-update test".into(),
+            platforms: HashMap::from([(
+                "windows-x86_64".into(),
+                starbridge_protocol::UpdateAsset {
+                    filename: "StarBridge-client-0.3.5-windows-x86_64.zip".into(),
+                    sha256: payload_sha,
+                    size: payload.len() as u64,
+                    url: format!("{upstream_base}/gh/StarBridge-client-0.3.5-windows-x86_64.zip"),
+                },
+            )]),
+        };
+        let payload_clone = payload.clone();
+        let upstream_router = Router::new()
+            .route(
+                "/latest.json",
+                get({
+                    let manifest = manifest.clone();
+                    move || {
+                        let manifest = manifest.clone();
+                        async move { Json(manifest) }
+                    }
+                }),
+            )
+            .route(
+                "/gh/StarBridge-client-0.3.5-windows-x86_64.zip",
+                get(move || {
+                    let data = payload_clone.clone();
+                    async move { data }
+                }),
+            );
+        tokio::spawn(async move {
+            axum::serve(upstream_listener, upstream_router).await.unwrap();
+        });
+
+        let temp = std::env::temp_dir().join(format!("starbridge-srv-upd-{}", uuid::Uuid::new_v4()));
+        let state = AppState::load(ServerConfig {
+            data_dir: temp.clone(),
+            headscale_api_url: "http://127.0.0.1:1".into(),
+            headscale_control_url: "https://hs.example.com".into(),
+            headscale_api_key: String::new(),
+            allow_registration: false,
+        })
+        .await
+        .unwrap()
+        .with_update_manifest_url(format!("{upstream_base}/latest.json"));
+        let srv_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_base = format!("http://{}", srv_listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(srv_listener, app(state)).await.unwrap();
+        });
+
+        let http = reqwest::Client::new();
+        let proxied: UpdateManifest = http
+            .get(format!("{srv_base}/api/v1/updates/latest.json"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(proxied.version, "0.3.5");
+        assert_eq!(
+            proxied.platforms["windows-x86_64"].url,
+            "/api/v1/updates/download/StarBridge-client-0.3.5-windows-x86_64.zip"
+        );
+
+        let downloaded = http
+            .get(format!("{srv_base}{}", proxied.platforms["windows-x86_64"].url))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        assert_eq!(downloaded.as_ref(), payload.as_slice());
+        assert!(temp
+            .join("update-cache/0.3.5/StarBridge-client-0.3.5-windows-x86_64.zip")
+            .is_file());
+
+        // 非白名单文件名应返回 404
+        let unknown = http
+            .get(format!("{srv_base}/api/v1/updates/download/not-in-manifest.zip"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
 
         let _ = tokio::fs::remove_dir_all(temp).await;
     }

@@ -22,6 +22,7 @@
     errorSource: '',
     busy: false,
     pinging: false,
+    updating: false,
     editingPeer: null,
     editDraft: { display_name: '', note: '', ssh_user: '', direct_only: false },
     menuOpen: false,
@@ -61,6 +62,7 @@
       client_ssh_command: ['POST', '/api/ssh/command', payload && payload.form],
       client_mcp_config: ['GET', '/api/mcp-config'],
       client_open_logs_dir: ['POST', '/api/logs/open', {}],
+      client_apply_update: ['POST', '/api/update/apply', {}],
     };
     if (command === 'client_get_autostart') return false;
     if (command === 'client_set_autostart') return Boolean(payload && payload.enabled);
@@ -341,6 +343,16 @@
         </div>`
       : '';
 
+    const upd = s.update && (s.update.status === 'ready_to_restart' || s.update.status === 'needs_elevation')
+      ? s.update
+      : null;
+    const updateBtnTitle = upd
+      ? (upd.needs_elevation ? t('点击授权管理员权限并升级到新版本') : t('新版本已在后台就绪，点击重启生效'))
+      : '';
+    const updateBtnHtml = upd
+      ? `<button type="button" class="btn btn-sm btn-update" data-action="apply-update" ${ui.updating ? 'disabled' : ''} title="${esc(updateBtnTitle)}">${esc(ui.updating ? t('升级中…') : t('升级 v{0}', upd.version))}</button>`
+      : '';
+
     return `<main class="main-page">
       <section class="self-bar">
         <div class="self-top">
@@ -348,6 +360,7 @@
             <button type="button" class="self-name-btn" data-action="edit-self" title="${esc(t('编辑本机信息'))}">${esc(selfDev.display_name)} &#9998;</button>
           </div>
           <div class="self-actions">
+            ${updateBtnHtml}
             <button type="button" class="btn btn-sm" data-action="ping-peers" ${(!hasOnlinePeers || ui.pinging) ? 'disabled' : ''}>${esc(ui.pinging ? t('测速中…') : t('测速刷新'))}</button>
             <div class="gear-wrap">
               <button type="button" class="btn btn-sm btn-settings ${ui.settingsOpen ? 'open' : ''}" data-action="toggle-settings" aria-haspopup="menu" aria-expanded="${ui.settingsOpen ? 'true' : 'false'}" title="${esc(t('设置'))}"><span>&#9881;</span><span>${esc(t('设置'))}</span></button>
@@ -586,6 +599,18 @@
     } else if (action === 'dismiss-error') {
       ui.errorSource = '';
       render();
+    } else if (action === 'apply-update') {
+      if (ui.updating) return;
+      ui.updating = true;
+      ui.errorSource = '';
+      render();
+      try {
+        await callBackend('client_apply_update');
+      } catch (err) {
+        ui.errorSource = i18n.source(err.message);
+        ui.updating = false;
+        render();
+      }
     } else if (action === 'delete-peer') {
       const peerName = actionEl.dataset.peer;
       let shouldRefreshAfterDelete = false;

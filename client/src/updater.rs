@@ -1,0 +1,988 @@
+//! 客户端自研双源自动更新器（自建服务端中转 + GitHub Releases 直连）。
+//!
+//! 核心约束：
+//! - 绝不在后台静默杀掉或重启正在运行的常驻进程；
+//! - 有写权限时：后台静默下载、SHA-256 校验、解压并原地预替换（Windows 通过重命名旧文件为 `.old.<ts>`
+//!   实现 0 断网替换，macOS 通过原子替换 `.app` 包实现），随后进入 `ready_to_restart`，顶部显示升级按钮；
+//! - 无写权限时（如 `C:\Program Files\`）：后台仅下载校验并解压到临时 staging 目录，进入 `needs_elevation`，
+//!   用户点击顶部升级按钮后弹原生 UAC / macOS 授权框提权替换，再由原普通权限进程拉起新版并退出旧进程。
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use starbridge_protocol::{
+    DEFAULT_GITHUB_UPDATE_MANIFEST_URL, UpdateAsset, UpdateManifest, is_newer_version, now_unix,
+};
+use std::{
+    fs,
+    io::{self, Read},
+    path::{Path, PathBuf},
+};
+
+/// 供前端 UI 渲染的更新状态视图。
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct UpdateStatusView {
+    /// `"idle"` | `"downloading"` | `"ready_to_restart"` | `"needs_elevation"` | `"error"`
+    pub status: String,
+    pub version: String,
+    /// `"server"` | `"github"` | `""`
+    pub source: String,
+    pub needs_elevation: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl UpdateStatusView {
+    pub fn idle() -> Self {
+        Self {
+            status: "idle".into(),
+            version: String::new(),
+            source: String::new(),
+            needs_elevation: false,
+            error: None,
+        }
+    }
+}
+
+/// 更新器内部维护的已就绪更新状态（包含本地路径，不直接暴露给前端）。
+#[derive(Clone, Debug)]
+pub struct PreparedUpdate {
+    pub version: String,
+    pub source: String,
+    pub needs_elevation: bool,
+    pub install_dir: PathBuf,
+    pub staging_dir: Option<PathBuf>,
+}
+
+impl PreparedUpdate {
+    pub fn to_view(&self) -> UpdateStatusView {
+        UpdateStatusView {
+            status: if self.needs_elevation {
+                "needs_elevation".into()
+            } else {
+                "ready_to_restart".into()
+            },
+            version: self.version.clone(),
+            source: self.source.clone(),
+            needs_elevation: self.needs_elevation,
+            error: None,
+        }
+    }
+}
+
+/// 返回当前客户端对应的发布清单平台键名。
+pub fn current_platform_key() -> Option<&'static str> {
+    if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        Some("windows-x86_64")
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some("darwin-arm64")
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        Some("darwin-x86_64")
+    } else {
+        None
+    }
+}
+
+/// 解析 GitHub 直连清单地址（支持通过环境变量 `STARBRIDGE_UPDATE_MANIFEST_URL` 覆盖，便于本地测试）。
+pub fn github_manifest_url() -> String {
+    std::env::var("STARBRIDGE_UPDATE_MANIFEST_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_GITHUB_UPDATE_MANIFEST_URL.to_string())
+}
+
+/// 根据当前可执行文件路径推算安装根目录：
+/// - Windows：可执行文件所在目录；
+/// - macOS：若位于 `*.app/Contents/MacOS/<bin>` 内，返回 `*.app` 目录，否则返回可执行文件所在目录。
+pub fn detect_install_dir(current_exe: &Path) -> Option<PathBuf> {
+    let exe_dir = current_exe.parent()?;
+    #[cfg(target_os = "macos")]
+    {
+        if exe_dir.file_name().and_then(|s| s.to_str()) == Some("MacOS") {
+            if let Some(contents) = exe_dir.parent() {
+                if contents.file_name().and_then(|s| s.to_str()) == Some("Contents") {
+                    if let Some(app_bundle) = contents.parent() {
+                        if app_bundle
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+                        {
+                            return Some(app_bundle.to_path_buf());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(exe_dir.to_path_buf())
+}
+
+/// 检测目标安装目录是否具备当前用户写权限（通过创建并立即删除临时探针文件验证）。
+pub fn can_write_install_dir(install_dir: &Path) -> bool {
+    let probe_dir = if install_dir
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+    {
+        install_dir.parent().unwrap_or(install_dir)
+    } else {
+        install_dir
+    };
+    let probe = probe_dir.join(format!(".starbridge-update-probe-{}", std::process::id()));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// 启动时顺手清理上一次原地预替换残留的 `*.old.*` 备份文件或目录（删不掉则静默跳过，留待下次清理）。
+pub fn cleanup_old_update_files(install_dir: &Path) {
+    let mut dirs_to_scan = vec![
+        install_dir.to_path_buf(),
+        install_dir.join("bin"),
+        install_dir.join("runtime"),
+    ];
+    if install_dir
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+    {
+        if let Some(parent) = install_dir.parent() {
+            dirs_to_scan.push(parent.to_path_buf());
+        }
+    }
+    for dir in dirs_to_scan {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.contains(".old.") {
+                let path = entry.path();
+                if path.is_dir() {
+                    let _ = fs::remove_dir_all(&path);
+                } else {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    }
+}
+
+pub fn sha256_file(path: &Path) -> io::Result<String> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+pub fn sha256_bytes(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// 安全解压 `.zip` 压缩包到 `dest_dir`（防御 Zip Slip 路径穿越并在 Unix 上恢复执行权限位）。
+pub fn extract_zip_archive(zip_path: &Path, dest_dir: &Path) -> anyhow::Result<()> {
+    if dest_dir.exists() {
+        fs::remove_dir_all(dest_dir)?;
+    }
+    fs::create_dir_all(dest_dir)?;
+    let file = fs::File::open(zip_path)?;
+    let mut archive = zip::ZipArchive::new(file)?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        let Some(rel_path) = entry.enclosed_name() else {
+            anyhow::bail!("更新压缩包包含非法路径: {}", entry.name());
+        };
+        let out_path = dest_dir.join(rel_path);
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path)?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut out_file = fs::File::create(&out_path)?;
+            io::copy(&mut entry, &mut out_file)?;
+            #[cfg(unix)]
+            if let Some(mode) = entry.unix_mode() {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(mode));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 定位解压目录中的实际负载根目录：
+/// - 若压缩包顶层仅含单个子目录（如 `StarBridge-client-0.3.5-windows-x86_64/` 或 `StarBridge.app/`），直接返回该子目录；
+/// - 否则返回 `staging_dir` 本身。
+pub fn find_extracted_payload_root(staging_dir: &Path) -> PathBuf {
+    let Ok(entries) = fs::read_dir(staging_dir) else {
+        return staging_dir.to_path_buf();
+    };
+    let children: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| !n.starts_with('.') && n != "__MACOSX")
+        })
+        .collect();
+    if children.len() == 1 && children[0].is_dir() {
+        children[0].clone()
+    } else {
+        staging_dir.to_path_buf()
+    }
+}
+
+/// 将 `payload_root` 中的新版本文件原地替换到 `install_dir`：
+/// - 若 `install_dir` 是 macOS `.app` 包：先将旧 `.app` 重命名为 `.app.old.<ts>`，再将新 `.app` 移入；
+/// - 否则（Windows 绿色目录）：递归对比 SHA-256，内容一致直接跳过（避免无谓替换 `tailscaled.exe`）；
+///   有变化的文件先将旧文件原地重命名为 `<name>.old.<ts>`，再把新文件写入原位置。
+pub fn apply_staged_update(payload_root: &Path, install_dir: &Path) -> anyhow::Result<usize> {
+    if !payload_root.is_dir() {
+        anyhow::bail!("更新负载目录不存在: {}", payload_root.display());
+    }
+    let ts = now_unix();
+    let is_macos_app = install_dir
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+    if is_macos_app {
+        let backup = install_dir.with_file_name(format!(
+            "{}.old.{ts}",
+            install_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("StarBridge.app")
+        ));
+        if install_dir.exists() {
+            fs::rename(install_dir, &backup)?;
+        }
+        if let Err(err) = move_or_copy_dir(payload_root, install_dir) {
+            if backup.exists() && !install_dir.exists() {
+                let _ = fs::rename(&backup, install_dir);
+            }
+            return Err(err);
+        }
+        return Ok(1);
+    }
+
+    fs::create_dir_all(install_dir)?;
+    let mut replaced = 0usize;
+    replace_dir_contents(payload_root, install_dir, ts, &mut replaced)?;
+    Ok(replaced)
+}
+
+fn replace_dir_contents(
+    src_dir: &Path,
+    dst_dir: &Path,
+    ts: u64,
+    replaced: &mut usize,
+) -> anyhow::Result<()> {
+    for entry in fs::read_dir(src_dir)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = dst_dir.join(entry.file_name());
+        if src_path.is_dir() {
+            fs::create_dir_all(&dst_path)?;
+            replace_dir_contents(&src_path, &dst_path, ts, replaced)?;
+            continue;
+        }
+        // 内容完全相同则跳过，例如 tailscaled.exe 未升级时零触碰
+        if dst_path.is_file() {
+            if let (Ok(src_sha), Ok(dst_sha)) = (sha256_file(&src_path), sha256_file(&dst_path)) {
+                if src_sha == dst_sha {
+                    continue;
+                }
+            }
+            let backup_name = format!(
+                "{}.old.{ts}",
+                dst_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("file")
+            );
+            let backup_path = dst_path.with_file_name(backup_name);
+            fs::rename(&dst_path, &backup_path)?;
+        }
+        fs::copy(&src_path, &dst_path)?;
+        #[cfg(unix)]
+        if let Ok(meta) = fs::metadata(&src_path) {
+            let _ = fs::set_permissions(&dst_path, meta.permissions());
+        }
+        *replaced += 1;
+    }
+    Ok(())
+}
+
+fn move_or_copy_dir(src: &Path, dst: &Path) -> anyhow::Result<()> {
+    if fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    copy_dir_recursive(src, dst)
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> anyhow::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if src_path.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path)?;
+        } else {
+            fs::copy(&src_path, &dst_path)?;
+            #[cfg(unix)]
+            if let Ok(meta) = fs::metadata(&src_path) {
+                let _ = fs::set_permissions(&dst_path, meta.permissions());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_download_url(manifest_url: &str, asset_url: &str) -> String {
+    if asset_url.starts_with("http://") || asset_url.starts_with("https://") {
+        return asset_url.to_string();
+    }
+    if let Ok(base) = reqwest::Url::parse(manifest_url) {
+        if let Ok(joined) = base.join(asset_url) {
+            return joined.to_string();
+        }
+    }
+    asset_url.to_string()
+}
+
+/// 组装双源检查列表：优先自建服务端中转（国内直连稳定），其次 GitHub Releases 直连。
+pub fn build_manifest_sources(
+    server_url: Option<&str>,
+    github_url: &str,
+) -> Vec<(String, String)> {
+    let mut sources = Vec::new();
+    if let Some(srv) = server_url.map(str::trim).filter(|s| !s.is_empty()) {
+        sources.push((
+            "server".to_string(),
+            format!("{}/api/v1/updates/latest.json", srv.trim_end_matches('/')),
+        ));
+    }
+    let gh = github_url.trim();
+    if !gh.is_empty() {
+        sources.push(("github".to_string(), gh.to_string()));
+    }
+    sources
+}
+
+/// 双源检查并准备更新（供后台定时任务与单测共用）：
+/// - 依次尝试 `sources`（任一源连通且版本严格大于 `current_version` 即启动下载与校验）；
+/// - 若 `can_write_install` 为真，直接静默原地预替换并返回 `needs_elevation = false`；
+/// - 否则保留解压后的 staging 目录并返回 `needs_elevation = true`。
+#[allow(clippy::too_many_arguments)]
+pub async fn check_and_prepare_update_with_options(
+    http: &reqwest::Client,
+    current_version: &str,
+    platform_key: &str,
+    sources: &[(String, String)],
+    data_root: &Path,
+    install_dir: &Path,
+    can_write_install: bool,
+) -> anyhow::Result<Option<PreparedUpdate>> {
+    let mut candidates: Vec<(String, String, UpdateManifest, UpdateAsset)> = Vec::new();
+    let mut last_err: Option<anyhow::Error> = None;
+
+    for (source_name, manifest_url) in sources {
+        match http.get(manifest_url).send().await {
+            Ok(resp) if resp.status().is_success() => match resp.json::<UpdateManifest>().await {
+                Ok(manifest) => {
+                    if !is_newer_version(current_version, &manifest.version) {
+                        tracing::debug!(
+                            source = %source_name,
+                            current = %current_version,
+                            remote = %manifest.version,
+                            "当前已是最新版本，无需更新"
+                        );
+                        continue;
+                    }
+                    if let Some(asset) = manifest.platforms.get(platform_key).cloned() {
+                        candidates.push((
+                            source_name.clone(),
+                            manifest_url.clone(),
+                            manifest,
+                            asset,
+                        ));
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(source = %source_name, url = %manifest_url, error = %err, "解析更新清单失败");
+                    last_err = Some(err.into());
+                }
+            },
+            Ok(resp) => {
+                let status = resp.status();
+                tracing::debug!(source = %source_name, url = %manifest_url, %status, "拉取更新清单返回非成功状态");
+                last_err = Some(anyhow::anyhow!("更新源 {source_name} 返回状态 {status}"));
+            }
+            Err(err) => {
+                tracing::debug!(source = %source_name, url = %manifest_url, error = %err, "连接更新源失败，尝试下一个源");
+                last_err = Some(err.into());
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        if let Some(err) = last_err {
+            return Err(err);
+        }
+        return Ok(None);
+    }
+
+    let updates_dir = data_root.join("updates");
+    tokio::fs::create_dir_all(&updates_dir).await?;
+
+    let mut download_err: Option<anyhow::Error> = None;
+    for (source_name, manifest_url, manifest, asset) in candidates {
+        let download_url = resolve_download_url(&manifest_url, &asset.url);
+        tracing::info!(
+            source = %source_name,
+            version = %manifest.version,
+            url = %download_url,
+            "发现新版本，开始后台静默下载更新包"
+        );
+        let resp = match http.get(&download_url).send().await {
+            Ok(r) if r.status().is_success() => r,
+            Ok(r) => {
+                download_err = Some(anyhow::anyhow!(
+                    "从 {source_name} 下载更新包失败: HTTP {}",
+                    r.status()
+                ));
+                continue;
+            }
+            Err(err) => {
+                download_err = Some(anyhow::anyhow!("从 {source_name} 下载更新包失败: {err}"));
+                continue;
+            }
+        };
+        let bytes = match resp.bytes().await {
+            Ok(b) => b,
+            Err(err) => {
+                download_err = Some(anyhow::anyhow!("读取更新包字节流失败: {err}"));
+                continue;
+            }
+        };
+        let actual_sha = sha256_bytes(&bytes);
+        if !asset.sha256.is_empty() && !actual_sha.eq_ignore_ascii_case(&asset.sha256) {
+            tracing::warn!(
+                source = %source_name,
+                expected = %asset.sha256,
+                actual = %actual_sha,
+                "更新包 SHA-256 校验失败，已拒绝使用"
+            );
+            download_err = Some(anyhow::anyhow!("更新包 SHA-256 校验失败"));
+            continue;
+        }
+
+        let zip_path = updates_dir.join(format!("{}.zip", manifest.version));
+        tokio::fs::write(&zip_path, &bytes).await?;
+        let staging_dir = updates_dir.join(format!("staging-{}", manifest.version));
+        let zip_for_extract = zip_path.clone();
+        let staging_for_extract = staging_dir.clone();
+        tokio::task::spawn_blocking(move || extract_zip_archive(&zip_for_extract, &staging_for_extract))
+            .await??;
+        let _ = tokio::fs::remove_file(&zip_path).await;
+
+        let payload_root = find_extracted_payload_root(&staging_dir);
+        if can_write_install {
+            let payload_clone = payload_root.clone();
+            let install_clone = install_dir.to_path_buf();
+            let replaced = tokio::task::spawn_blocking(move || {
+                apply_staged_update(&payload_clone, &install_clone)
+            })
+            .await??;
+            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+            tracing::info!(
+                source = %source_name,
+                version = %manifest.version,
+                replaced,
+                "已在后台完成新版本原地预替换，等待用户点击升级重启或下次启动生效"
+            );
+            return Ok(Some(PreparedUpdate {
+                version: manifest.version,
+                source: source_name,
+                needs_elevation: false,
+                install_dir: install_dir.to_path_buf(),
+                staging_dir: None,
+            }));
+        }
+
+        tracing::info!(
+            source = %source_name,
+            version = %manifest.version,
+            staging = %payload_root.display(),
+            "安装目录无写入权限，已就绪至临时目录，等待用户点击升级按钮并授权提权"
+        );
+        return Ok(Some(PreparedUpdate {
+            version: manifest.version,
+            source: source_name,
+            needs_elevation: true,
+            install_dir: install_dir.to_path_buf(),
+            staging_dir: Some(payload_root),
+        }));
+    }
+
+    if let Some(err) = download_err {
+        return Err(err);
+    }
+    Ok(None)
+}
+
+/// 当安装目录无写权限、用户主动点击升级按钮时，弹出原生提权确认并执行替换。
+/// 成功后仍由原普通权限进程负责拉起新版，确保新版保持普通用户权限。
+pub fn run_elevated_apply(
+    current_exe: &Path,
+    staging_dir: &Path,
+    install_dir: &Path,
+) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        run_windows_uac_apply(current_exe, staging_dir, install_dir)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = current_exe;
+        run_macos_admin_apply(staging_dir, install_dir)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = current_exe;
+        apply_staged_update(staging_dir, install_dir).map(|_| ())
+    }
+}
+
+/// 以当前普通用户权限拉起新版客户端。
+pub fn relaunch_updated_app(current_exe: &Path, install_dir: &Path) -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = current_exe;
+        if install_dir
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+        {
+            std::process::Command::new("open")
+                .args(["-n", &install_dir.to_string_lossy()])
+                .spawn()?;
+            return Ok(());
+        }
+    }
+    let _ = install_dir;
+    std::process::Command::new(current_exe).spawn()?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.chars().any(|c| matches!(c, ' ' | '\t' | '"')) {
+        return arg.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            out.push_str(&"\\".repeat(backslashes * 2 + 1));
+            out.push('"');
+            backslashes = 0;
+        } else {
+            out.push_str(&"\\".repeat(backslashes));
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    out.push_str(&"\\".repeat(backslashes * 2));
+    out.push('"');
+    out
+}
+
+#[cfg(windows)]
+fn run_windows_uac_apply(
+    current_exe: &Path,
+    staging_dir: &Path,
+    install_dir: &Path,
+) -> anyhow::Result<()> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct ShellExecuteInfoW {
+        cbSize: u32,
+        fMask: u32,
+        hwnd: *mut std::ffi::c_void,
+        lpVerb: *const u16,
+        lpFile: *const u16,
+        lpParameters: *const u16,
+        lpDirectory: *const u16,
+        nShow: i32,
+        hInstApp: *mut std::ffi::c_void,
+        lpIDList: *mut std::ffi::c_void,
+        lpClass: *const u16,
+        hkeyClass: *mut std::ffi::c_void,
+        dwHotKey: u32,
+        hIconOrMonitor: *mut std::ffi::c_void,
+        hProcess: *mut std::ffi::c_void,
+    }
+
+    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+    const SW_HIDE: i32 = 0;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+    const ERROR_CANCELLED: u32 = 1223;
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteExW(pExecInfo: *mut ShellExecuteInfoW) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn WaitForSingleObject(hHandle: *mut std::ffi::c_void, dwMilliseconds: u32) -> u32;
+        fn GetExitCodeProcess(hProcess: *mut std::ffi::c_void, lpExitCode: *mut u32) -> i32;
+        fn CloseHandle(hObject: *mut std::ffi::c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    fn to_wide(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    let params = format!(
+        "--apply-update-from {} --apply-update-to {}",
+        quote_windows_arg(&staging_dir.to_string_lossy()),
+        quote_windows_arg(&install_dir.to_string_lossy()),
+    );
+    let verb_w = to_wide(OsStr::new("runas"));
+    let file_w = to_wide(current_exe.as_os_str());
+    let params_w = to_wide(OsStr::new(&params));
+
+    let mut info = ShellExecuteInfoW {
+        cbSize: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        hwnd: std::ptr::null_mut(),
+        lpVerb: verb_w.as_ptr(),
+        lpFile: file_w.as_ptr(),
+        lpParameters: params_w.as_ptr(),
+        lpDirectory: std::ptr::null(),
+        nShow: SW_HIDE,
+        hInstApp: std::ptr::null_mut(),
+        lpIDList: std::ptr::null_mut(),
+        lpClass: std::ptr::null(),
+        hkeyClass: std::ptr::null_mut(),
+        dwHotKey: 0,
+        hIconOrMonitor: std::ptr::null_mut(),
+        hProcess: std::ptr::null_mut(),
+    };
+
+    let ok = unsafe { ShellExecuteExW(&mut info) };
+    if ok == 0 {
+        let code = unsafe { GetLastError() };
+        if code == ERROR_CANCELLED {
+            anyhow::bail!("已取消管理员授权，未执行升级");
+        }
+        anyhow::bail!("拉起管理员升级进程失败 (Win32 error {code})");
+    }
+
+    let mut exit_code: u32 = 1;
+    if !info.hProcess.is_null() {
+        unsafe {
+            WaitForSingleObject(info.hProcess, INFINITE);
+            GetExitCodeProcess(info.hProcess, &mut exit_code);
+            CloseHandle(info.hProcess);
+        }
+    }
+    if exit_code != 0 {
+        anyhow::bail!("管理员升级进程执行失败 (exit={exit_code})");
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn run_macos_admin_apply(staging_dir: &Path, install_dir: &Path) -> anyhow::Result<()> {
+    let ts = now_unix();
+    let backup = install_dir.with_file_name(format!(
+        "{}.old.{ts}",
+        install_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("StarBridge.app")
+    ));
+    let escape_sh = |p: &Path| p.to_string_lossy().replace('\'', "'\\''");
+    let shell_cmd = format!(
+        "mv '{}' '{}' && cp -R '{}' '{}'",
+        escape_sh(install_dir),
+        escape_sh(&backup),
+        escape_sh(staging_dir),
+        escape_sh(install_dir),
+    );
+    let apple_script = format!(
+        "do shell script \"{}\" with administrator privileges",
+        shell_cmd.replace('\\', "\\\\").replace('"', "\\\"")
+    );
+    let output = std::process::Command::new("osascript")
+        .args(["-e", &apple_script])
+        .output()?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!("macOS 管理员授权升级失败: {}", err.trim());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Router, routing::get};
+    use std::collections::HashMap;
+    use std::io::Write;
+
+    fn build_test_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut cursor = io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            for (name, data) in files {
+                zip.start_file(*name, options).unwrap();
+                zip.write_all(data).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    #[tokio::test]
+    async fn dual_source_fallback_and_in_place_pre_replace_work_with_local_mock_server() {
+        let temp = std::env::temp_dir().join(format!("starbridge-upd-{}", uuid::Uuid::new_v4()));
+        let install_dir = temp.join("install");
+        let data_root = temp.join("data");
+        fs::create_dir_all(install_dir.join("bin")).unwrap();
+        fs::create_dir_all(&data_root).unwrap();
+
+        // 模拟现有旧版安装目录：starbridge.exe 会变化，tailscaled.exe 内容不变
+        fs::write(install_dir.join("starbridge-client.exe"), b"old-client-v0.3.4").unwrap();
+        fs::write(install_dir.join("bin/tailscaled.exe"), b"same-tailscaled-binary").unwrap();
+
+        let zip_bytes = build_test_zip(&[
+            (
+                "StarBridge-client-0.3.5-windows-x86_64/starbridge-client.exe",
+                b"new-client-v0.3.5",
+            ),
+            (
+                "StarBridge-client-0.3.5-windows-x86_64/bin/tailscaled.exe",
+                b"same-tailscaled-binary",
+            ),
+        ]);
+        let zip_sha = sha256_bytes(&zip_bytes);
+        let zip_len = zip_bytes.len() as u64;
+        let zip_bytes_shared = std::sync::Arc::new(zip_bytes);
+
+        // 启动本地模拟更新服务器（模拟 GitHub 源）
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let manifest = UpdateManifest {
+            version: "0.3.5".into(),
+            published_at: "2026-12-26T00:00:00Z".into(),
+            notes: "test release".into(),
+            platforms: HashMap::from([(
+                "windows-x86_64".into(),
+                UpdateAsset {
+                    filename: "StarBridge-client-0.3.5-windows-x86_64.zip".into(),
+                    sha256: zip_sha,
+                    size: zip_len,
+                    url: format!("{base_url}/download/app.zip"),
+                },
+            )]),
+        };
+        let router = Router::new()
+            .route(
+                "/latest.json",
+                get({
+                    let manifest = manifest.clone();
+                    move || {
+                        let manifest = manifest.clone();
+                        async move { axum::Json(manifest) }
+                    }
+                }),
+            )
+            .route(
+                "/download/app.zip",
+                get({
+                    let bytes = zip_bytes_shared.clone();
+                    move || {
+                        let bytes = bytes.clone();
+                        async move { (*bytes).clone() }
+                    }
+                }),
+            );
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let http = reqwest::Client::new();
+        // 源 1 故意不可达，验证自动回退到源 2
+        let sources = vec![
+            ("server".into(), "http://127.0.0.1:1/api/v1/updates/latest.json".into()),
+            ("github".into(), format!("{base_url}/latest.json")),
+        ];
+
+        // 1) 有写权限场景：原地预替换，跳过未变化的 tailscaled.exe，旧 client 改名为 .old.*
+        let prepared = check_and_prepare_update_with_options(
+            &http,
+            "0.3.4",
+            "windows-x86_64",
+            &sources,
+            &data_root,
+            &install_dir,
+            true,
+        )
+        .await
+        .unwrap()
+        .expect("should prepare update");
+
+        assert_eq!(prepared.version, "0.3.5");
+        assert_eq!(prepared.source, "github");
+        assert!(!prepared.needs_elevation);
+        assert_eq!(
+            fs::read(install_dir.join("starbridge-client.exe")).unwrap(),
+            b"new-client-v0.3.5"
+        );
+        // 确认旧文件被改名为 .old.* 且未变化的 tailscaled.exe 没有产生 .old.*
+        let root_olds: Vec<_> = fs::read_dir(&install_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".old."))
+            .collect();
+        assert_eq!(root_olds.len(), 1);
+        let bin_olds: Vec<_> = fs::read_dir(install_dir.join("bin"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".old."))
+            .collect();
+        assert_eq!(bin_olds.len(), 0);
+
+        // 启动时清理 .old.* 残留
+        cleanup_old_update_files(&install_dir);
+        let remaining_olds: Vec<_> = fs::read_dir(&install_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".old."))
+            .collect();
+        assert_eq!(remaining_olds.len(), 0);
+
+        // 2) 无写权限场景：不碰 install_dir，停留在 needs_elevation 并保留 staging 目录
+        let ro_install = temp.join("readonly-install");
+        fs::create_dir_all(&ro_install).unwrap();
+        fs::write(ro_install.join("starbridge-client.exe"), b"old-ro-v0.3.4").unwrap();
+        let elevated = check_and_prepare_update_with_options(
+            &http,
+            "0.3.4",
+            "windows-x86_64",
+            &sources,
+            &data_root,
+            &ro_install,
+            false,
+        )
+        .await
+        .unwrap()
+        .expect("should stage for elevation");
+        assert!(elevated.needs_elevation);
+        assert_eq!(
+            fs::read(ro_install.join("starbridge-client.exe")).unwrap(),
+            b"old-ro-v0.3.4"
+        );
+        let staged = elevated.staging_dir.as_ref().unwrap();
+        assert!(staged.join("starbridge-client.exe").is_file());
+
+        // 模拟提权进程执行替换
+        apply_staged_update(staged, &ro_install).unwrap();
+        assert_eq!(
+            fs::read(ro_install.join("starbridge-client.exe")).unwrap(),
+            b"new-client-v0.3.5"
+        );
+
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[tokio::test]
+    async fn tampered_zip_is_rejected_by_sha256_check() {
+        let temp = std::env::temp_dir().join(format!("starbridge-bad-upd-{}", uuid::Uuid::new_v4()));
+        let install_dir = temp.join("install");
+        let data_root = temp.join("data");
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::create_dir_all(&data_root).unwrap();
+        fs::write(install_dir.join("starbridge-client.exe"), b"old-v0.3.4").unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let manifest = UpdateManifest {
+            version: "0.3.5".into(),
+            published_at: String::new(),
+            notes: String::new(),
+            platforms: HashMap::from([(
+                "windows-x86_64".into(),
+                UpdateAsset {
+                    filename: "bad.zip".into(),
+                    sha256: "0".repeat(64),
+                    size: 16,
+                    url: format!("{base_url}/bad.zip"),
+                },
+            )]),
+        };
+        let router = Router::new()
+            .route("/latest.json", get(move || async move { axum::Json(manifest.clone()) }))
+            .route("/bad.zip", get(|| async { b"corrupted-payload".to_vec() }));
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let err = check_and_prepare_update_with_options(
+            &reqwest::Client::new(),
+            "0.3.4",
+            "windows-x86_64",
+            &[("github".into(), format!("{base_url}/latest.json"))],
+            &data_root,
+            &install_dir,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("SHA-256"));
+        assert_eq!(
+            fs::read(install_dir.join("starbridge-client.exe")).unwrap(),
+            b"old-v0.3.4"
+        );
+        let _ = fs::remove_dir_all(temp);
+    }
+}

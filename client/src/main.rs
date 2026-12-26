@@ -23,6 +23,12 @@ struct Args {
     /// Start hidden in the system tray (used by OS autostart).
     #[arg(long)]
     minimized: bool,
+    /// Internal elevated updater helper: staged payload directory.
+    #[arg(long, hide = true)]
+    apply_update_from: Option<PathBuf>,
+    /// Internal elevated updater helper: target installation directory.
+    #[arg(long, hide = true)]
+    apply_update_to: Option<PathBuf>,
 }
 
 fn main() {
@@ -38,6 +44,10 @@ fn main() {
 
 fn run() -> anyhow::Result<()> {
     let args = Args::parse();
+    if let (Some(from), Some(to)) = (&args.apply_update_from, &args.apply_update_to) {
+        starbridge_client::updater::apply_staged_update(from, to)?;
+        return Ok(());
+    }
     let headless = args.headless || !cfg!(feature = "desktop");
     let explicit_dir = match &args.data_dir {
         Some(p) => Some(std::path::absolute(p)?),

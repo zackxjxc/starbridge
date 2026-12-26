@@ -39,6 +39,7 @@ pub mod process;
 pub mod secure_store;
 pub mod sshd;
 pub mod tailscale;
+pub mod updater;
 
 const CLIENT_HTML: &str = include_str!("../../client-ui/index.html");
 const CLIENT_JS: &str = include_str!("../../client-ui/app.js");
@@ -95,12 +96,50 @@ pub struct ClientSnapshot {
     pub tun_fake_ip_detected: bool,
     pub self_device: SelfDeviceView,
     pub peers: Vec<PeerDeviceView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update: Option<updater::UpdateStatusView>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct McpConfigPayload {
     pub mcp_binary: String,
     pub json: String,
+}
+
+const SELF_OFFLINE_HEAL_THRESHOLD_SECS: u64 = 60;
+const SELF_OFFLINE_HEAL_COOLDOWN_SECS: u64 = 300;
+
+/// 监控 `tailscaled` 是否陷入“进程在跑但长期连不上控制面（Self.Online == false）”的假死状态。
+#[derive(Clone, Debug, Default)]
+struct ControlPlaneWatchdog {
+    offline_since: Option<u64>,
+    last_heal_at: u64,
+}
+
+impl ControlPlaneWatchdog {
+    fn evaluate(&mut self, now: u64, backend_running: bool, self_online: bool) -> bool {
+        if !backend_running || self_online {
+            self.offline_since = None;
+            return false;
+        }
+        let since = *self.offline_since.get_or_insert(now);
+        if now.saturating_sub(since) < SELF_OFFLINE_HEAL_THRESHOLD_SECS {
+            return false;
+        }
+        if self.last_heal_at > 0 && now.saturating_sub(self.last_heal_at) < SELF_OFFLINE_HEAL_COOLDOWN_SECS {
+            return false;
+        }
+        true
+    }
+
+    fn mark_healed(&mut self, now: u64) {
+        self.offline_since = None;
+        self.last_heal_at = now;
+    }
+
+    fn reset(&mut self) {
+        self.offline_since = None;
+    }
 }
 
 struct AppInner {
@@ -118,6 +157,9 @@ struct AppInner {
     tun_fake_ip_detected: bool,
     bootstrapped_peers: HashSet<String>,
     client_pubkey: String,
+    prepared_update: Option<updater::PreparedUpdate>,
+    update_status: updater::UpdateStatusView,
+    control_watchdog: ControlPlaneWatchdog,
 }
 
 #[derive(Clone)]
@@ -316,6 +358,9 @@ impl ClientApp {
                 tun_fake_ip_detected: false,
                 bootstrapped_peers: HashSet::new(),
                 client_pubkey,
+                prepared_update: None,
+                update_status: updater::UpdateStatusView::idle(),
+                control_watchdog: ControlPlaneWatchdog::default(),
             })),
             supervisor: Arc::new(Mutex::new(supervisor)),
             sshd: Arc::new(Mutex::new(None)),
@@ -333,6 +378,11 @@ impl ClientApp {
         let sshd_app = self.clone();
         tokio::spawn(async move {
             sshd_app.ensure_embedded_sshd().await;
+        });
+
+        let updater_app = self.clone();
+        tokio::spawn(async move {
+            updater_app.background_update_loop().await;
         });
 
         let watchdog_app = self.clone();
@@ -365,7 +415,9 @@ impl ClientApp {
 
         let Some(session) = session else {
             self.supervisor.lock().await.stop().await;
-            self.inner.write().await.tun_fake_ip_detected = false;
+            let mut guard = self.inner.write().await;
+            guard.tun_fake_ip_detected = false;
+            guard.control_watchdog.reset();
             return;
         };
 
@@ -531,7 +583,13 @@ impl ClientApp {
             }
         }
 
-        {
+        let backend_running = status.backend_state == "Running";
+        let self_online = status
+            .self_node
+            .as_ref()
+            .is_some_and(|n| n.online);
+        let now = starbridge_protocol::now_unix();
+        let should_check_heal = {
             let mut guard = self.inner.write().await;
             if guard.session.is_none() {
                 return;
@@ -542,13 +600,51 @@ impl ClientApp {
                     guard.ping_probes.remove(&peer.peer_name);
                 }
             }
-            if status.backend_state == "Running" {
+            if backend_running && self_online {
                 guard.network_state = "connected".into();
                 guard.last_error = None;
+            } else if backend_running {
+                guard.network_state = "reconnecting".into();
             } else {
                 guard.network_state = "connecting".into();
             }
             guard.live_status = Some(status);
+            guard
+                .control_watchdog
+                .evaluate(now, backend_running, self_online)
+        };
+
+        if should_check_heal {
+            // 若当前有活跃 SSH 会话则暂缓重启，避免打断正在执行的远程任务。
+            if !mcp::list_active_session_peers(&self.root).is_empty() {
+                tracing::debug!("检测到 tailscaled 控制面失联，但存在活跃 SSH 会话，暂缓自动自愈重启");
+                return;
+            }
+            // 通过域名探测控制面健康接口，确认网络和控制面本身正常后再重启卡死的 tailscaled。
+            let health_ok = self
+                .http
+                .get(format!("{}/api/health", session.server_url))
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success());
+            if health_ok {
+                tracing::warn!(
+                    peer = %active_peer_name,
+                    "检测到 tailscaled 持续连不上控制面（Self.Online=false），但控制面健康接口正常，正在自动重启 tailscaled 自愈"
+                );
+                {
+                    let mut sup = self.supervisor.lock().await;
+                    sup.stop().await;
+                    let _ = sup.ensure_running(&active_peer_name).await;
+                }
+                {
+                    let mut guard = self.inner.write().await;
+                    guard.control_watchdog.mark_healed(starbridge_protocol::now_unix());
+                    guard.network_state = "reconnecting".into();
+                }
+                self.wakeup.notify_one();
+            }
         }
     }
 
@@ -887,7 +983,132 @@ impl ClientApp {
             tun_fake_ip_detected: guard.tun_fake_ip_detected,
             self_device,
             peers,
+            update: if guard.update_status.status == "idle" {
+                None
+            } else {
+                Some(guard.update_status.clone())
+            },
         }
+    }
+
+    async fn background_update_loop(&self) {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(install_dir) = updater::detect_install_dir(&exe) {
+                updater::cleanup_old_update_files(&install_dir);
+            }
+        }
+        let Some(platform_key) = updater::current_platform_key() else {
+            return;
+        };
+        let initial_delay_secs = std::env::var("STARBRIDGE_UPDATE_INITIAL_DELAY_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(20);
+        let check_interval = Duration::from_secs(4 * 3600);
+        let update_http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(120))
+            .user_agent(format!("starbridge-client/{}", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
+        tokio::time::sleep(Duration::from_secs(initial_delay_secs)).await;
+        loop {
+            if self.shutting_down.load(Ordering::Acquire) {
+                return;
+            }
+            let (server_url, current_prepared_ver) = {
+                let guard = self.inner.read().await;
+                let url = guard
+                    .session
+                    .as_ref()
+                    .map(|s| s.server_url.clone())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        if guard.config.server_url.is_empty() {
+                            None
+                        } else {
+                            Some(guard.config.server_url.clone())
+                        }
+                    });
+                let prepared = guard.prepared_update.as_ref().map(|p| p.version.clone());
+                (url, prepared)
+            };
+            let current_ver = current_prepared_ver
+                .as_deref()
+                .unwrap_or(env!("CARGO_PKG_VERSION"));
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(install_dir) = updater::detect_install_dir(&exe) {
+                    let can_write = updater::can_write_install_dir(&install_dir);
+                    let sources = updater::build_manifest_sources(
+                        server_url.as_deref(),
+                        &updater::github_manifest_url(),
+                    );
+                    match updater::check_and_prepare_update_with_options(
+                        &update_http,
+                        current_ver,
+                        platform_key,
+                        &sources,
+                        &self.root,
+                        &install_dir,
+                        can_write,
+                    )
+                    .await
+                    {
+                        Ok(Some(prepared)) => {
+                            let view = prepared.to_view();
+                            let mut guard = self.inner.write().await;
+                            guard.prepared_update = Some(prepared);
+                            guard.update_status = view;
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            tracing::debug!(error = %err, "后台自动更新检查未获取到新版本");
+                        }
+                    }
+                }
+            }
+            tokio::time::sleep(check_interval).await;
+        }
+    }
+
+    /// 用户主动点击顶部升级按钮时触发：
+    /// - 无写权限（`needs_elevation`）：弹原生 UAC / macOS 授权框执行文件替换，完成后以普通权限拉起新版；
+    /// - 有写权限（`ready_to_restart`）：文件已在后台预替换完成，直接以普通权限拉起新版。
+    /// 调用方（桌面壳）随后应优雅退出当前旧进程。
+    pub async fn apply_prepared_update(&self) -> Result<(), ClientError> {
+        let prepared = self
+            .inner
+            .read()
+            .await
+            .prepared_update
+            .clone()
+            .ok_or_else(|| ClientError::bad_request("当前没有待应用的更新版本"))?;
+        let current_exe = std::env::current_exe().map_err(ClientError::internal)?;
+
+        if prepared.needs_elevation {
+            let staging = prepared
+                .staging_dir
+                .clone()
+                .ok_or_else(|| ClientError::internal("缺少待安装的临时更新目录"))?;
+            let exe_clone = current_exe.clone();
+            let install_clone = prepared.install_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                updater::run_elevated_apply(&exe_clone, &staging, &install_clone)
+            })
+            .await
+            .map_err(ClientError::internal)?
+            .map_err(|err| ClientError::bad_request(err.to_string()))?;
+            if let Some(staging) = &prepared.staging_dir {
+                if let Some(parent) = staging.parent() {
+                    let _ = tokio::fs::remove_dir_all(parent).await;
+                }
+            }
+        }
+
+        updater::relaunch_updated_app(&current_exe, &prepared.install_dir)
+            .map_err(|err| ClientError::internal(format!("启动新版客户端失败: {err}")))?;
+        Ok(())
     }
 
     pub async fn probe_server(&self, form: ProbeForm) -> Result<HealthResponse, ClientError> {
@@ -1368,6 +1589,14 @@ impl ClientApp {
                 ),
             )
             .route(
+                "/api/update/apply",
+                post(|State(app): State<ClientApp>| async move {
+                    app.apply_prepared_update()
+                        .await
+                        .map(|()| Json(serde_json::json!({ "ok": true })))
+                }),
+            )
+            .route(
                 "/api/mcp-config",
                 get(|State(app): State<ClientApp>| async move { app.mcp_config().map(Json) }),
             )
@@ -1542,6 +1771,9 @@ mod tests {
             tun_fake_ip_detected: false,
             bootstrapped_peers: HashSet::from(["zack-pc".into(), "mac".into()]),
             client_pubkey: String::new(),
+            prepared_update: None,
+            update_status: updater::UpdateStatusView::idle(),
+            control_watchdog: ControlPlaneWatchdog::default(),
         };
 
         apply_deleted_device_state(&mut inner, "zack-pc", HashMap::new());
@@ -1559,5 +1791,29 @@ mod tests {
         assert!(!inner.probing_peers.contains("zack-pc"));
         assert!(!inner.bootstrapped_peers.contains("zack-pc"));
         assert!(inner.bootstrapped_peers.contains("mac"));
+    }
+
+    #[test]
+    fn control_plane_watchdog_heals_after_threshold_and_respects_cooldown() {
+        let mut wd = ControlPlaneWatchdog::default();
+        // 正常在线不触发
+        assert!(!wd.evaluate(1000, true, true));
+        // 刚离线不立即触发
+        assert!(!wd.evaluate(1010, true, false));
+        assert!(!wd.evaluate(1069, true, false));
+        // 连续离线满 60 秒触发自愈
+        assert!(wd.evaluate(1070, true, false));
+        wd.mark_healed(1070);
+
+        // 冷却期（300 秒）内即使再次持续离线也不重复触发
+        assert!(!wd.evaluate(1100, true, false));
+        assert!(!wd.evaluate(1200, true, false));
+        assert!(!wd.evaluate(1369, true, false));
+        // 超过冷却期且再次持续离线满 60 秒后允许再次自愈
+        assert!(wd.evaluate(1370, true, false));
+
+        // 恢复在线后重置离线计时
+        assert!(!wd.evaluate(1380, true, true));
+        assert!(!wd.evaluate(1390, true, false));
     }
 }

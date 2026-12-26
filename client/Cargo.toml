@@ -42,6 +42,7 @@ tokio-socks = "0.5"
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 starbridge-server = { path = "../server" }
