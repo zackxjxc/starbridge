@@ -109,8 +109,23 @@
     ['请输入用户名（2~32 字符）和至少 6 位密码', 'Enter a username (2-32 chars) and a password of at least 6 characters'],
     ['服务器 URL 必须以 https:// 或 http:// 开头', 'Server URL must start with https:// or http://'],
     ['请输入服务器 URL（例如 https://your-server.example.com）', 'Please enter a server URL (e.g. https://your-server.example.com)'],
+    ['请输入服务器 URL、用户名和密码', 'Please enter server URL, username, and password'],
+    ['服务器 URL 不能包含空白字符', 'Server URL must not contain whitespace'],
+    ['登录已失效，请重新登录', 'Session expired; please sign in again'],
+    ['登录令牌已过期，请重新登录', 'Session token expired; please sign in again'],
+    ['请先登录账号', 'Please sign in first'],
+    ['已取消管理员授权，未执行升级', 'Administrator authorization was canceled; update was not applied'],
+    ['当前没有待应用的更新版本', 'No prepared update is currently available'],
+    ['升级正在执行中，请勿重复点击', 'An update is already in progress'],
+    ['未找到指定的离线设备记录', 'Offline device record was not found'],
+    ['用户名长度须在 2 到 32 个字符之间', 'Username must be between 2 and 32 characters'],
+    ['密码长度须在 6 到 128 个字符之间', 'Password must be between 6 and 128 characters'],
+    ['设备备注仅支持单行文本', 'Device note must be a single line'],
   ]);
-  const reverseErrors = new Map([...serverErrors.entries()].map(([zh, en]) => [en, zh]));
+  const reverseErrors = new Map([
+    ...Object.entries(english).map(([zh, en]) => [en, zh]),
+    ...[...serverErrors.entries()].map(([zh, en]) => [en, zh]),
+  ]);
 
   function readSaved() {
     try {
@@ -165,8 +180,15 @@
     const zh = source(msg);
     if (locale() !== 'en') return zh;
     if (serverErrors.has(zh)) return serverErrors.get(zh);
+    if (Object.hasOwn(english, zh)) return english[zh];
     if (zh.startsWith('无法连接服务器:')) {
       return 'Cannot reach server:' + zh.slice('无法连接服务器:'.length);
+    }
+    if (zh.startsWith('启动新版客户端失败:')) {
+      return 'Failed to launch updated client:' + zh.slice('启动新版客户端失败:'.length);
+    }
+    if (zh.startsWith('macOS 管理员授权升级失败:')) {
+      return 'macOS administrator update failed:' + zh.slice('macOS 管理员授权升级失败:'.length);
     }
     return zh;
   }

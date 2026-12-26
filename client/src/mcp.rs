@@ -777,15 +777,46 @@ pub async fn run_proxy(data_root: &Path, host: &str, port: u16) -> anyhow::Resul
         stdout: tokio::io::stdout(),
     };
 
-    if must_direct {
-        let target_peer_name = peer.peer_name.clone();
-        let socket_path = runtime.socket_path.clone();
-        let monitor = async {
-            let mut ticker = tokio::time::interval(Duration::from_secs(1));
-            ticker.tick().await; // skip immediate tick
-            loop {
-                ticker.tick().await;
-                if let Ok(current) = query_tailscale_status(&tailscale_bin, &socket_path).await {
+    let target_peer_name = peer.peer_name.clone();
+    let socket_path = runtime.socket_path.clone();
+    let data_root_owned = data_root.to_path_buf();
+    let profiles_path = data_root_owned.join(crate::tailscale::DEVICE_PROFILES_JSON_FILE);
+    let mut last_profiles_stamp: Option<(Option<std::time::SystemTime>, u64)> =
+        tokio::fs::metadata(&profiles_path)
+            .await
+            .ok()
+            .map(|m| (m.modified().ok(), m.len()));
+    let mut active_direct_only = must_direct;
+    let monitor = async {
+        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+        ticker.tick().await; // skip immediate tick
+        let mut consecutive_query_failures = 0u32;
+        loop {
+            ticker.tick().await;
+            let cur_stamp = tokio::fs::metadata(&profiles_path)
+                .await
+                .ok()
+                .map(|m| (m.modified().ok(), m.len()));
+            if cur_stamp != last_profiles_stamp {
+                last_profiles_stamp = cur_stamp;
+                match read_cached_profiles(&data_root_owned).await {
+                    Ok(latest_profiles) => {
+                        active_direct_only =
+                            effective_direct_only(&self_peer_id, &target_peer_name, &latest_profiles);
+                    }
+                    Err(_) if active_direct_only => {
+                        return;
+                    }
+                    Err(_) => {}
+                }
+            }
+            if !active_direct_only {
+                consecutive_query_failures = 0;
+                continue;
+            }
+            match query_tailscale_status(&tailscale_bin, &socket_path).await {
+                Ok(current) => {
+                    consecutive_query_failures = 0;
                     let still_direct = current
                         .peers
                         .iter()
@@ -795,25 +826,28 @@ pub async fn run_proxy(data_root: &Path, host: &str, port: u16) -> anyhow::Resul
                         return;
                     }
                 }
-            }
-        };
-
-        tokio::select! {
-            res = tokio::io::copy_bidirectional(&mut stdio, &mut tcp) => {
-                let _ = res?;
-                Ok(())
-            }
-            _ = monitor => {
-                let _ = tcp.shutdown().await;
-                anyhow::bail!(
-                    "[StarBridge 合规熔断] 传输期间与「{}」的点对点直连已中断，为防止数据回退至公网中转，已立即切断会话。",
-                    peer.peer_name
-                )
+                Err(_) => {
+                    consecutive_query_failures += 1;
+                    if consecutive_query_failures >= 2 {
+                        return;
+                    }
+                }
             }
         }
-    } else {
-        let _ = tokio::io::copy_bidirectional(&mut stdio, &mut tcp).await?;
-        Ok(())
+    };
+
+    tokio::select! {
+        res = tokio::io::copy_bidirectional(&mut stdio, &mut tcp) => {
+            let _ = res?;
+            Ok(())
+        }
+        _ = monitor => {
+            let _ = tcp.shutdown().await;
+            anyhow::bail!(
+                "[StarBridge 合规熔断] 传输期间已启用双向「仅限直连」保护且与「{}」无点对点直连，为防止数据经公网中转，已立即切断会话。",
+                peer.peer_name
+            )
+        }
     }
 }
 
@@ -879,12 +913,13 @@ pub fn locate_mcp_binary() -> anyhow::Result<PathBuf> {
 }
 
 pub fn build_proxy_command_option(mcp_exe: &Path, custom_data_dir: Option<&Path>) -> String {
-    let exe_str = mcp_exe.to_string_lossy();
+    // OpenSSH 解析 ProxyCommand 时会先展开 `%` 宏，路径中的字面量 `%` 必须转义为 `%%`。
+    let exe_str = mcp_exe.to_string_lossy().replace('%', "%%");
     match custom_data_dir {
-        Some(dir) => format!(
-            "ProxyCommand=\"{exe_str}\" --data-dir \"{}\" proxy %h %p",
-            dir.display()
-        ),
+        Some(dir) => {
+            let dir_str = dir.to_string_lossy().replace('%', "%%");
+            format!("ProxyCommand=\"{exe_str}\" --data-dir \"{dir_str}\" proxy %h %p")
+        }
         None => format!("ProxyCommand=\"{exe_str}\" proxy %h %p"),
     }
 }
@@ -1132,10 +1167,21 @@ pub fn build_mkdir_command(dir: &str, target_os: &str) -> anyhow::Result<String>
         anyhow::bail!("远端目录路径包含非法控制字符");
     }
     if target_os.eq_ignore_ascii_case("windows") {
+        if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+            let rest_escaped = rest.replace('/', "\\").replace('\'', "''");
+            return Ok(format!(
+                "New-Item -ItemType Directory -Force -Path (Join-Path $HOME '{rest_escaped}') | Out-Null"
+            ));
+        }
         let escaped = trimmed.replace('\'', "''");
         Ok(format!(
             "New-Item -ItemType Directory -Force -Path '{escaped}' | Out-Null"
         ))
+    } else if trimmed == "~" || trimmed == "~/" {
+        Ok("mkdir -p -- \"$HOME\"".to_string())
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        let escaped = rest.replace('\'', "'\\''");
+        Ok(format!("mkdir -p -- \"$HOME\"/'{escaped}'"))
     } else {
         let escaped = trimmed.replace('\'', "'\\''");
         Ok(format!("mkdir -p -- '{escaped}'"))
@@ -1207,6 +1253,24 @@ async fn ensure_remote_directory(
     Ok(())
 }
 
+fn sanitize_local_scp_path(local_path: &str) -> String {
+    if local_path.starts_with('-') {
+        return format!("./{local_path}");
+    }
+    let bytes = local_path.as_bytes();
+    let is_windows_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'/' || bytes[2] == b'\\');
+    if !is_windows_drive && !local_path.starts_with('/') && !local_path.starts_with("./") {
+        let first_sep = local_path.find(['/', '\\']).unwrap_or(local_path.len());
+        if local_path[..first_sep].contains(':') {
+            return format!("./{local_path}");
+        }
+    }
+    local_path.to_string()
+}
+
 /// 构建系统 `scp` 命令参数（复用现有 2222 SFTP 通道与 `starbridge-mcp proxy`，自动继承 `direct_only` 合规熔断）。
 #[allow(clippy::too_many_arguments)]
 pub fn build_scp_args(
@@ -1221,7 +1285,7 @@ pub fn build_scp_args(
     recursive: bool,
     upload: bool,
 ) -> Vec<String> {
-    let mut args = Vec::with_capacity(20);
+    let mut args = Vec::with_capacity(22);
     if recursive {
         args.push("-r".into());
     }
@@ -1243,7 +1307,9 @@ pub fn build_scp_args(
     args.push("ServerAliveInterval=15".into());
     args.push("-o".into());
     args.push(proxy_opt.to_string());
+    args.push("--".into());
 
+    let safe_local = sanitize_local_scp_path(local_path);
     let normalized_remote = if target_os.eq_ignore_ascii_case("windows") {
         remote_path.replace('\\', "/")
     } else {
@@ -1251,11 +1317,11 @@ pub fn build_scp_args(
     };
     let remote_spec = format!("{ssh_user}@{peer_id}:{normalized_remote}");
     if upload {
-        args.push(local_path.to_string());
+        args.push(safe_local);
         args.push(remote_spec);
     } else {
         args.push(remote_spec);
-        args.push(local_path.to_string());
+        args.push(safe_local);
     }
     args
 }
@@ -1319,14 +1385,21 @@ async fn execute_file_transfer(
 
     let client_key = crate::sshd::client_private_key_path(data_root);
     let key_opt = client_key.is_file().then_some(client_key.as_path());
-    let ssh_user = if target.ssh_user.is_empty() {
+    let raw_ssh_user = if target.ssh_user.is_empty() {
         starbridge_protocol::EMBEDDED_SSH_USER
     } else {
         target.ssh_user.as_str()
     };
+    let ssh_user_validated = crate::account::validate_ssh_user_token(raw_ssh_user)?;
+    let ssh_user = ssh_user_validated.as_str();
 
     if upload {
-        if let Some(remote_parent) = extract_remote_parent_dir(remote_trimmed, &target.os) {
+        let dir_probe_path = if recursive {
+            remote_trimmed.trim_end_matches(['/', '\\'])
+        } else {
+            remote_trimmed
+        };
+        if let Some(remote_parent) = extract_remote_parent_dir(dir_probe_path, &target.os) {
             ensure_remote_directory(
                 key_opt,
                 &proxy_opt,
@@ -2190,5 +2263,65 @@ mod tests {
         );
         let posix_cmd = build_mkdir_command("/tmp/zack's dir/🚀", "macos").unwrap();
         assert_eq!(posix_cmd, "mkdir -p -- '/tmp/zack'\\''s dir/🚀'");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tilde_mkdir_expands_home_without_creating_literal_tilde_and_scp_protects_special_paths() {
+        let temp = std::env::temp_dir().join(format!("starbridge-tilde-{}", uuid::Uuid::new_v4()));
+        let fake_home = temp.join("home");
+        let work_cwd = temp.join("cwd");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        std::fs::create_dir_all(&work_cwd).unwrap();
+
+        let cmd = build_mkdir_command("~/reports/2026's summary", "macos").unwrap();
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&cmd)
+            .env("HOME", &fake_home)
+            .current_dir(&work_cwd)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(
+            !work_cwd.join("~").exists(),
+            "must never create a literal `~` folder in working directory"
+        );
+        assert!(
+            fake_home.join("reports/2026's summary").is_dir(),
+            "tilde path must expand under $HOME"
+        );
+
+        let scp_args = build_scp_args(
+            None,
+            "ProxyCommand=sb proxy %h %p",
+            2222,
+            "starbridge",
+            "mac-1",
+            "macos",
+            "-leading-dash.txt",
+            "/tmp/out.txt",
+            false,
+            true,
+        );
+        assert!(scp_args.contains(&"--".to_string()));
+        assert!(scp_args.contains(&"./-leading-dash.txt".to_string()));
+
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[tokio::test]
+    async fn corrupted_profiles_cache_fails_closed_instead_of_silently_defaulting() {
+        let root = std::env::temp_dir().join(format!("starbridge-corrupt-prof-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        tokio::fs::write(root.join("device-profiles.json"), b"{corrupted-json")
+            .await
+            .unwrap();
+        let res = crate::tailscale::read_cached_profiles(&root).await;
+        assert!(
+            res.is_err(),
+            "corrupted device-profiles.json must return Err (fail-closed) rather than silently disabling direct_only"
+        );
+        let _ = tokio::fs::remove_dir_all(root).await;
     }
 }

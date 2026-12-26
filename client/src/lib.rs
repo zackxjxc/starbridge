@@ -109,18 +109,58 @@ pub struct McpConfigPayload {
 }
 
 const SELF_OFFLINE_HEAL_THRESHOLD_SECS: u64 = 60;
+const SELF_STARTING_HEAL_THRESHOLD_SECS: u64 = 90;
 const SELF_OFFLINE_HEAL_COOLDOWN_SECS: u64 = 300;
+const SLEEP_JUMP_RESET_SECS: u64 = 20;
 
-/// 监控 `tailscaled` 是否陷入“进程在跑但长期连不上控制面（Self.Online == false）”的假死状态。
+/// 监控 `tailscaled` 是否陷入“进程在跑但长期连不上控制面（Self.Online == false）”或长期卡在 Starting 的假死状态。
 #[derive(Clone, Debug, Default)]
 struct ControlPlaneWatchdog {
     offline_since: Option<u64>,
+    starting_since: Option<u64>,
+    last_tick_at: u64,
     last_heal_at: u64,
 }
 
 impl ControlPlaneWatchdog {
+    #[cfg(test)]
     fn evaluate(&mut self, now: u64, backend_running: bool, self_online: bool) -> bool {
-        if !backend_running || self_online {
+        let state = if backend_running { "Running" } else { "Stopped" };
+        self.evaluate_with_state_inner(now, state, self_online, false)
+    }
+
+    fn evaluate_with_state(&mut self, now: u64, backend_state: &str, self_online: bool) -> bool {
+        self.evaluate_with_state_inner(now, backend_state, self_online, true)
+    }
+
+    fn evaluate_with_state_inner(
+        &mut self,
+        now: u64,
+        backend_state: &str,
+        self_online: bool,
+        detect_sleep_jump: bool,
+    ) -> bool {
+        // 检测到系统合盖休眠后刚唤醒（相邻两次 tick 挂钟跳变超过 20 秒），重置失联计时给足正常重连窗口。
+        if detect_sleep_jump
+            && self.last_tick_at > 0
+            && now.saturating_sub(self.last_tick_at) > SLEEP_JUMP_RESET_SECS
+        {
+            self.offline_since = None;
+            self.starting_since = None;
+        }
+        self.last_tick_at = now;
+
+        let in_cooldown = self.last_heal_at > 0
+            && now.saturating_sub(self.last_heal_at) < SELF_OFFLINE_HEAL_COOLDOWN_SECS;
+
+        if backend_state == "Starting" {
+            self.offline_since = None;
+            let since = *self.starting_since.get_or_insert(now);
+            return now.saturating_sub(since) >= SELF_STARTING_HEAL_THRESHOLD_SECS && !in_cooldown;
+        }
+        self.starting_since = None;
+
+        if backend_state != "Running" || self_online {
             self.offline_since = None;
             return false;
         }
@@ -128,19 +168,19 @@ impl ControlPlaneWatchdog {
         if now.saturating_sub(since) < SELF_OFFLINE_HEAL_THRESHOLD_SECS {
             return false;
         }
-        if self.last_heal_at > 0 && now.saturating_sub(self.last_heal_at) < SELF_OFFLINE_HEAL_COOLDOWN_SECS {
-            return false;
-        }
-        true
+        !in_cooldown
     }
 
     fn mark_healed(&mut self, now: u64) {
         self.offline_since = None;
+        self.starting_since = None;
         self.last_heal_at = now;
     }
 
     fn reset(&mut self) {
         self.offline_since = None;
+        self.starting_since = None;
+        self.last_tick_at = 0;
     }
 }
 
@@ -193,6 +233,14 @@ fn evaluate_idle_restart(
     (Some(since), ready)
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+struct TailscaleStateOwner {
+    server_url: String,
+    username: String,
+}
+
+const TAILSCALE_OWNER_FILE: &str = "owner.json";
+
 #[derive(Clone)]
 pub struct ClientApp {
     pub root: PathBuf,
@@ -201,7 +249,9 @@ pub struct ClientApp {
     inner: Arc<RwLock<AppInner>>,
     supervisor: Arc<Mutex<tailscale::TailscaleSupervisor>>,
     sshd: Arc<Mutex<Option<sshd::EmbeddedSshd>>>,
+    update_apply_lock: Arc<Mutex<()>>,
     wakeup: Arc<Notify>,
+    update_wakeup: Arc<Notify>,
     shutting_down: Arc<AtomicBool>,
     tasks_started: Arc<AtomicBool>,
     started_at_unix: u64,
@@ -346,6 +396,7 @@ impl ClientApp {
         let local_id = identity::load_or_init_identity(&root).await?;
         let (_, client_pubkey) = sshd::load_or_create_client_key(&root).await?;
         let session = secure_store::load_session(&root).await.unwrap_or(None);
+        let ts_dir = root.join("tailscale");
         if let Some(saved) = &session {
             if config.server_url.is_empty() {
                 config.server_url = saved.server_url.clone();
@@ -353,8 +404,23 @@ impl ClientApp {
             if config.last_username.is_empty() {
                 config.last_username = saved.username.clone();
             }
+            if let Ok(owner_bytes) = tokio::fs::read(ts_dir.join(TAILSCALE_OWNER_FILE)).await {
+                if let Ok(owner) = serde_json::from_slice::<TailscaleStateOwner>(&owner_bytes) {
+                    if owner.server_url != saved.server_url || owner.username != saved.username {
+                        let _ = tokio::fs::remove_dir_all(&ts_dir).await;
+                    }
+                }
+            }
+        } else if ts_dir.exists() {
+            // 会话不存在或已过期时同步清除残留的旧 tailscaled.state，防止下次登录其他账号发生虚拟网串号。
+            let _ = tokio::fs::remove_dir_all(&ts_dir).await;
         }
-        let profiles = tailscale::read_cached_profiles(&root).await.unwrap_or_default();
+        let profiles = if session.is_some() {
+            tailscale::read_cached_profiles(&root).await.unwrap_or_default()
+        } else {
+            let _ = tokio::fs::remove_file(root.join(tailscale::DEVICE_PROFILES_JSON_FILE)).await;
+            HashMap::new()
+        };
         // 客户端重启后清空上次残留的测速缓存，不展示过期旧延迟。
         let ping_probes = HashMap::new();
         let _ = tailscale::write_ping_probes(&root, &ping_probes).await;
@@ -400,7 +466,9 @@ impl ClientApp {
             })),
             supervisor: Arc::new(Mutex::new(supervisor)),
             sshd: Arc::new(Mutex::new(None)),
+            update_apply_lock: Arc::new(Mutex::new(())),
             wakeup: Arc::new(Notify::new()),
+            update_wakeup: Arc::new(Notify::new()),
             shutting_down: Arc::new(AtomicBool::new(false)),
             tasks_started: Arc::new(AtomicBool::new(false)),
             started_at_unix: starbridge_protocol::now_unix(),
@@ -485,7 +553,18 @@ impl ClientApp {
         });
     }
 
+    async fn is_active_session_token(&self, token: &str) -> bool {
+        self.inner
+            .read()
+            .await
+            .session
+            .as_ref()
+            .is_some_and(|s| s.access_token == token)
+    }
+
     async fn watchdog_step(&self, tick_count: u64) {
+        self.ensure_embedded_sshd().await;
+
         let (session, peer_name, already_bootstrapped, control_url) = {
             let guard = self.inner.read().await;
             (
@@ -499,7 +578,6 @@ impl ClientApp {
         let Some(session) = session else {
             self.supervisor.lock().await.stop().await;
             let mut guard = self.inner.write().await;
-            guard.tun_fake_ip_detected = false;
             guard.control_watchdog.reset();
             return;
         };
@@ -520,9 +598,15 @@ impl ClientApp {
         };
         let runtime_fut = async {
             let mut sup = self.supervisor.lock().await;
+            if !self.is_active_session_token(&session.access_token).await {
+                return Err(anyhow::anyhow!("会话已切换或已退出"));
+            }
             sup.ensure_running(&peer_name).await
         };
         let (_, runtime) = tokio::join!(prepare_fut, runtime_fut);
+        if !self.is_active_session_token(&session.access_token).await {
+            return;
+        }
         let runtime = match runtime {
             Ok(rt) => rt,
             Err(err) => {
@@ -686,14 +770,15 @@ impl ClientApp {
             }
         }
 
-        let backend_running = status.backend_state == "Running";
+        let backend_state_str = status.backend_state.clone();
+        let backend_running = backend_state_str == "Running";
         let self_online = status
             .self_node
             .as_ref()
             .is_some_and(|n| n.online);
         let has_online_peer = status.peers.iter().any(|p| p.online);
         let now = starbridge_protocol::now_unix();
-        let should_check_heal = {
+        let (should_check_heal, current_control_url) = {
             let mut guard = self.inner.write().await;
             if guard.session.is_none() {
                 return;
@@ -716,9 +801,10 @@ impl ClientApp {
                 guard.network_state = "connecting".into();
             }
             guard.live_status = Some(status);
-            guard
+            let heal = guard
                 .control_watchdog
-                .evaluate(now, backend_running, self_online)
+                .evaluate_with_state(now, &backend_state_str, self_online);
+            (heal, guard.control_url.clone())
         };
 
         if should_check_heal {
@@ -727,15 +813,29 @@ impl ClientApp {
                 tracing::debug!("检测到 tailscaled 控制面失联，但存在活跃 SSH 会话，暂缓自动自愈重启");
                 return;
             }
-            // 通过域名探测控制面健康接口，确认网络和控制面本身正常后再重启卡死的 tailscaled。
-            let health_ok = self
+            // 先确认账号控制面与真实 Headscale 控制面本身可达，避免 Headscale 维护期间误杀活跃点对点直连。
+            let server_health_ok = self
                 .http
                 .get(format!("{}/api/health", session.server_url))
                 .timeout(Duration::from_secs(5))
                 .send()
                 .await
                 .is_ok_and(|r| r.status().is_success());
-            if health_ok {
+            let control_health_ok = if current_control_url.trim().is_empty() {
+                true
+            } else {
+                let probe_url = format!("{}/health", current_control_url.trim_end_matches('/'));
+                self.http
+                    .get(&probe_url)
+                    .timeout(Duration::from_secs(5))
+                    .send()
+                    .await
+                    .is_ok_and(|r| !r.status().is_server_error())
+            };
+            if server_health_ok
+                && control_health_ok
+                && self.is_active_session_token(&session.access_token).await
+            {
                 tracing::warn!(
                     peer = %active_peer_name,
                     "检测到 tailscaled 持续连不上控制面（Self.Online=false），但控制面健康接口正常，正在自动重启 tailscaled 自愈"
@@ -743,12 +843,16 @@ impl ClientApp {
                 {
                     let mut sup = self.supervisor.lock().await;
                     sup.stop().await;
-                    let _ = sup.ensure_running(&active_peer_name).await;
+                    if self.is_active_session_token(&session.access_token).await {
+                        let _ = sup.ensure_running(&active_peer_name).await;
+                    }
                 }
                 {
                     let mut guard = self.inner.write().await;
-                    guard.control_watchdog.mark_healed(starbridge_protocol::now_unix());
-                    guard.network_state = "reconnecting".into();
+                    if guard.session.as_ref().is_some_and(|s| s.access_token == session.access_token) {
+                        guard.control_watchdog.mark_healed(starbridge_protocol::now_unix());
+                        guard.network_state = "reconnecting".into();
+                    }
                 }
                 self.wakeup.notify_one();
             }
@@ -862,13 +966,18 @@ impl ClientApp {
         request_pre_auth_key: bool,
     ) -> Result<TailscaleBootstrapResponse, ClientError> {
         let client_pubkey = {
-            let mut guard = self.inner.write().await;
-            if guard.client_pubkey.is_empty() {
-                if let Ok((_, pk)) = sshd::load_or_create_client_key(&self.root).await {
-                    guard.client_pubkey = pk;
+            let existing = self.inner.read().await.client_pubkey.clone();
+            if !existing.is_empty() {
+                existing
+            } else if let Ok((_, pk)) = sshd::load_or_create_client_key(&self.root).await {
+                let mut guard = self.inner.write().await;
+                if guard.session.as_ref().is_some_and(|s| s.access_token == session.access_token) {
+                    guard.client_pubkey = pk.clone();
                 }
+                pk
+            } else {
+                String::new()
             }
-            guard.client_pubkey.clone()
         };
         let req = TailscaleBootstrapRequest {
             peer_name: peer_name.to_string(),
@@ -894,17 +1003,27 @@ impl ClientApp {
             return Err(ClientError::unauthorized("登录凭证已过期，请重新登录"));
         }
         let boot: TailscaleBootstrapResponse = Self::parse_api_response(resp).await?;
-        let _ = tailscale::write_cached_profiles(&self.root, &boot.profiles).await;
+        if !self.is_active_session_token(&session.access_token).await {
+            return Ok(boot);
+        }
         let detected_fake_ip =
             detect_tun_fake_ip(&[session.server_url.as_str(), boot.control_url.as_str()]).await;
-        {
+        let still_active = {
             let mut guard = self.inner.write().await;
-            guard.profiles = boot.profiles.clone();
-            guard.control_url = boot.control_url.clone();
-            guard.tun_fake_ip_detected = detected_fake_ip;
-            guard.bootstrapped_peers.insert(peer_name.to_string());
+            if guard.session.as_ref().is_some_and(|s| s.access_token == session.access_token) {
+                guard.profiles = boot.profiles.clone();
+                guard.control_url = boot.control_url.clone();
+                guard.tun_fake_ip_detected = detected_fake_ip;
+                guard.bootstrapped_peers.insert(peer_name.to_string());
+                true
+            } else {
+                false
+            }
+        };
+        if still_active {
+            let _ = tailscale::write_cached_profiles(&self.root, &boot.profiles).await;
+            self.sync_sshd_authorized_keys().await;
         }
-        self.sync_sshd_authorized_keys().await;
         Ok(boot)
     }
 
@@ -920,18 +1039,33 @@ impl ClientApp {
             .await
             .map_err(ClientError::network)?;
         if resp.status() == StatusCode::UNAUTHORIZED {
-            self.force_clear_invalid_session("登录凭证已过期，请重新登录").await;
+            if self.is_active_session_token(&session.access_token).await {
+                self.force_clear_invalid_session("登录凭证已过期，请重新登录").await;
+            }
             return Err(ClientError::unauthorized("登录凭证已过期，请重新登录"));
         }
         let data: DeviceProfilesResponse = Self::parse_api_response(resp).await?;
-        let _ = tailscale::write_cached_profiles(&self.root, &data.profiles).await;
-        self.inner.write().await.profiles = data.profiles;
-        self.sync_sshd_authorized_keys().await;
+        let still_active = {
+            let mut guard = self.inner.write().await;
+            if guard.session.as_ref().is_some_and(|s| s.access_token == session.access_token) {
+                guard.profiles = data.profiles.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if still_active {
+            let _ = tailscale::write_cached_profiles(&self.root, &data.profiles).await;
+            self.sync_sshd_authorized_keys().await;
+        }
         Ok(())
     }
 
     async fn force_clear_invalid_session(&self, message: &str) {
         self.supervisor.lock().await.logout_and_cleanup().await;
+        if let Some(server) = self.sshd.lock().await.as_ref() {
+            server.update_authorized_keys(HashSet::new()).await;
+        }
         let mut guard = self.inner.write().await;
         guard.session = None;
         guard.profiles.clear();
@@ -1114,9 +1248,13 @@ impl ClientApp {
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0);
         let check_interval = Duration::from_secs(4 * 3600);
+        let mut consecutive_failures: u32 = 0;
 
         if initial_delay_secs > 0 {
-            tokio::time::sleep(Duration::from_secs(initial_delay_secs)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(initial_delay_secs)) => {}
+                _ = self.update_wakeup.notified() => {}
+            }
         }
         loop {
             if self.shutting_down.load(Ordering::Acquire) {
@@ -1142,6 +1280,7 @@ impl ClientApp {
             let current_ver = current_prepared_ver
                 .as_deref()
                 .unwrap_or(env!("CARGO_PKG_VERSION"));
+            let mut failed_this_round = false;
             if let Ok(exe) = std::env::current_exe() {
                 if let Some(install_dir) = updater::detect_install_dir(&exe) {
                     let can_write = updater::can_write_install_dir(&install_dir);
@@ -1182,12 +1321,14 @@ impl ClientApp {
                     .await
                     {
                         Ok(Some(prepared)) => {
+                            consecutive_failures = 0;
                             let view = prepared.to_view();
                             let mut guard = self.inner.write().await;
                             guard.prepared_update = Some(prepared);
                             guard.update_status = view;
                         }
                         Ok(None) => {
+                            consecutive_failures = 0;
                             let mut guard = self.inner.write().await;
                             if guard.prepared_update.is_none()
                                 && guard.update_status.status == "downloading"
@@ -1196,7 +1337,13 @@ impl ClientApp {
                             }
                         }
                         Err(err) => {
-                            tracing::warn!(error = %err, "后台自动更新检查或下载失败");
+                            failed_this_round = true;
+                            consecutive_failures = consecutive_failures.saturating_add(1);
+                            tracing::warn!(
+                                error = %err,
+                                consecutive_failures,
+                                "后台自动更新检查或下载失败，将按短退避策略重试"
+                            );
                             let mut guard = self.inner.write().await;
                             if guard.prepared_update.is_none()
                                 && guard.update_status.status == "downloading"
@@ -1207,7 +1354,19 @@ impl ClientApp {
                     }
                 }
             }
-            tokio::time::sleep(check_interval).await;
+            let next_sleep = if failed_this_round {
+                match consecutive_failures {
+                    1 => Duration::from_secs(60),
+                    2 => Duration::from_secs(300),
+                    _ => Duration::from_secs(1800),
+                }
+            } else {
+                check_interval
+            };
+            tokio::select! {
+                _ = tokio::time::sleep(next_sleep) => {}
+                _ = self.update_wakeup.notified() => {}
+            }
         }
     }
 
@@ -1289,6 +1448,9 @@ impl ClientApp {
     /// - 有写权限（`ready_to_restart`）：文件已在后台预替换完成，直接以普通权限拉起新版。
     /// 调用方（桌面壳）随后应优雅退出当前旧进程。
     pub async fn apply_prepared_update(&self) -> Result<(), ClientError> {
+        let Ok(_apply_guard) = self.update_apply_lock.try_lock() else {
+            return Err(ClientError::bad_request("升级正在执行中，请勿重复点击"));
+        };
         let prepared = self
             .inner
             .read()
@@ -1311,10 +1473,8 @@ impl ClientApp {
             .await
             .map_err(ClientError::internal)?
             .map_err(|err| ClientError::bad_request(err.to_string()))?;
-            if let Some(staging) = &prepared.staging_dir {
-                if let Some(parent) = staging.parent() {
-                    let _ = tokio::fs::remove_dir_all(parent).await;
-                }
+            if let Some(cleanup_dir) = &prepared.cleanup_dir {
+                let _ = tokio::fs::remove_dir_all(cleanup_dir).await;
             }
         }
 
@@ -1323,17 +1483,31 @@ impl ClientApp {
         Ok(())
     }
 
+    async fn enrich_network_error_with_fake_ip(
+        &self,
+        url: &str,
+        err: reqwest::Error,
+    ) -> ClientError {
+        let mut base = ClientError::network(err);
+        if detect_tun_fake_ip(&[url]).await {
+            self.inner.write().await.tun_fake_ip_detected = true;
+            base.message.push_str(
+                "（检测到本机代理软件 TUN Fake-IP 劫持了该域名，请将其加入代理直连 / fake-ip-filter）",
+            );
+        }
+        base
+    }
+
     pub async fn probe_server(&self, form: ProbeForm) -> Result<HealthResponse, ClientError> {
         let url = normalize_server_url(&form.server_url)
             .map_err(|err| ClientError::bad_request(err.to_string()))?;
-        let resp = self
-            .http
-            .get(format!("{url}/api/health"))
-            .send()
-            .await
-            .map_err(ClientError::network)?;
+        let resp = match self.http.get(format!("{url}/api/health")).send().await {
+            Ok(r) => r,
+            Err(err) => return Err(self.enrich_network_error_with_fake_ip(&url, err).await),
+        };
         let health: HealthResponse = Self::parse_api_response(resp).await?;
         let mut guard = self.inner.write().await;
+        guard.tun_fake_ip_detected = false;
         guard.allow_registration = Some(health.allow_registration);
         if guard.session.is_none() {
             guard.config.server_url = url;
@@ -1372,7 +1546,7 @@ impl ClientApp {
         }
 
         let endpoint = if registering { "register" } else { "login" };
-        let resp = self
+        let resp = match self
             .http
             .post(format!("{server_url}/api/v1/auth/{endpoint}"))
             .json(&AuthRequest {
@@ -1381,8 +1555,33 @@ impl ClientApp {
             })
             .send()
             .await
-            .map_err(ClientError::network)?;
+        {
+            Ok(r) => r,
+            Err(err) => {
+                return Err(self.enrich_network_error_with_fake_ip(&server_url, err).await);
+            }
+        };
         let auth: AuthResponse = Self::parse_api_response(resp).await?;
+
+        let ts_dir = self.root.join("tailscale");
+        let owner_path = ts_dir.join(TAILSCALE_OWNER_FILE);
+        let new_owner = TailscaleStateOwner {
+            server_url: server_url.clone(),
+            username: auth.username.clone(),
+        };
+        let should_wipe_tailscale = match tokio::fs::read(&owner_path).await {
+            Ok(bytes) => serde_json::from_slice::<TailscaleStateOwner>(&bytes)
+                .map(|old| old != new_owner)
+                .unwrap_or(true),
+            Err(_) => ts_dir.exists(),
+        };
+        if should_wipe_tailscale {
+            self.supervisor.lock().await.logout_and_cleanup().await;
+        }
+        let _ = tokio::fs::create_dir_all(&ts_dir).await;
+        if let Ok(owner_bytes) = serde_json::to_vec(&new_owner) {
+            let _ = secure_store::write_private(&owner_path, &owner_bytes).await;
+        }
 
         let saved = secure_store::SavedSession {
             server_url: server_url.clone(),
@@ -1411,6 +1610,7 @@ impl ClientApp {
 
         let _ = self.call_bootstrap(&saved, &peer_name, false).await;
         self.wakeup.notify_one();
+        self.update_wakeup.notify_one();
         Ok(self.snapshot().await)
     }
 
@@ -1429,7 +1629,7 @@ impl ClientApp {
         }
         self.supervisor.lock().await.logout_and_cleanup().await;
         let _ = tokio::fs::remove_file(self.root.join(tailscale::PING_PROBES_JSON_FILE)).await;
-        sshd::remove_keys(&self.root).await;
+        sshd::remove_client_key(&self.root).await;
         if let Some(server) = self.sshd.lock().await.as_ref() {
             server.update_authorized_keys(HashSet::new()).await;
         }
@@ -1473,6 +1673,10 @@ impl ClientApp {
             .send()
             .await
             .map_err(ClientError::network)?;
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            self.force_clear_invalid_session("登录凭证已过期，请重新登录").await;
+            return Err(ClientError::unauthorized("登录凭证已过期，请重新登录"));
+        }
         let updated: DeviceProfilesResponse = Self::parse_api_response(resp).await?;
         let _ = tailscale::write_cached_profiles(&self.root, &updated.profiles).await;
         self.inner.write().await.profiles = updated.profiles;
@@ -1511,6 +1715,10 @@ impl ClientApp {
             .send()
             .await
             .map_err(ClientError::network)?;
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            self.force_clear_invalid_session("登录凭证已过期，请重新登录").await;
+            return Err(ClientError::unauthorized("登录凭证已过期，请重新登录"));
+        }
         let updated: DeviceProfilesResponse = Self::parse_api_response(resp).await?;
         let _ = tailscale::write_cached_profiles(&self.root, &updated.profiles).await;
         apply_deleted_device_state(&mut *self.inner.write().await, &peer_name, updated.profiles);
@@ -1837,6 +2045,7 @@ impl ClientApp {
     pub async fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::Release);
         self.wakeup.notify_waiters();
+        self.update_wakeup.notify_waiters();
         if let Some(mut server) = self.sshd.lock().await.take() {
             server.stop();
         }
@@ -2042,6 +2251,105 @@ mod tests {
         // 恢复在线后重置离线计时
         assert!(!wd.evaluate(1380, true, true));
         assert!(!wd.evaluate(1390, true, false));
+
+        // 休眠唤醒挂钟跳变（>20s）应重置失联计时，绝不刚开盖就立即误杀；正常 4s 轮询下 Starting 卡满 90s 应自愈
+        let mut sleep_wd = ControlPlaneWatchdog::default();
+        assert!(!sleep_wd.evaluate_with_state(2000, "Running", false));
+        assert!(!sleep_wd.evaluate_with_state(2600, "Running", false));
+        let mut healed_starting = false;
+        for t in (2604..=2700).step_by(4) {
+            if sleep_wd.evaluate_with_state(t, "Starting", false) {
+                healed_starting = true;
+                assert!(t >= 2694);
+                break;
+            }
+        }
+        assert!(healed_starting, "Starting state lasting >= 90s under normal ticks must heal");
+    }
+
+    #[tokio::test]
+    async fn switching_account_wipes_stale_tailscale_state_and_inflight_refresh_cannot_revive_after_logout() {
+        let temp = std::env::temp_dir().join(format!("starbridge-acct-iso-{}", uuid::Uuid::new_v4()));
+        let hs_router = Router::new().route(
+            "/api/v1/user",
+            get(|| async { Json(serde_json::json!({ "users": [{ "id": 1, "name": "u-alice-2bd806c9" }] })) })
+                .post(|| async { Json(serde_json::json!({ "user": { "id": 1, "name": "u-alice-2bd806c9" } })) }),
+        );
+        let hs_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hs_url = format!("http://{}", hs_listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(hs_listener, hs_router).await.unwrap() });
+
+        let srv_state = starbridge_server::AppState::load(starbridge_server::ServerConfig {
+            data_dir: temp.join("server"),
+            headscale_api_url: hs_url,
+            headscale_control_url: "https://hs.example.com".into(),
+            headscale_api_key: String::new(),
+            allow_registration: true,
+        })
+        .await
+        .unwrap();
+        let srv_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_url = format!("http://{}", srv_listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(srv_listener, starbridge_server::app(srv_state))
+                .await
+                .unwrap();
+        });
+
+        let client_root = temp.join("client");
+        let stale_ts_state = client_root.join("tailscale").join("tailscaled.state");
+        tokio::fs::create_dir_all(stale_ts_state.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&stale_ts_state, b"stale-nodekey-from-old-account")
+            .await
+            .unwrap();
+
+        let app = ClientApp::load(client_root.clone()).await.unwrap();
+        app.register(RegisterForm {
+            server_url: srv_url.clone(),
+            username: "alice".into(),
+            password: "password123".into(),
+            confirm_password: "password123".into(),
+        })
+        .await
+        .unwrap();
+
+        assert!(!stale_ts_state.exists());
+
+        let captured_session = app.inner.read().await.session.clone().unwrap();
+        app.logout().await.unwrap();
+        let _ = app.refresh_profiles_from_server(&captured_session).await;
+        assert!(
+            app.inner.read().await.profiles.is_empty()
+                && !client_root.join("device-profiles.json").exists()
+        );
+
+        app.shutdown().await;
+        let _ = tokio::fs::remove_dir_all(temp).await;
+    }
+
+    #[tokio::test]
+    async fn logout_preserves_machine_sshd_host_key() {
+        let temp = std::env::temp_dir().join(format!("starbridge-hostkey-{}", uuid::Uuid::new_v4()));
+        let client_root = temp.join("client");
+        let app = ClientApp::load(client_root.clone()).await.unwrap();
+        let host_before = sshd::load_or_create_host_key(&client_root)
+            .await
+            .unwrap()
+            .public_key()
+            .to_openssh()
+            .unwrap();
+        app.logout().await.unwrap();
+        let host_after = sshd::load_or_create_host_key(&client_root)
+            .await
+            .unwrap()
+            .public_key()
+            .to_openssh()
+            .unwrap();
+        assert_eq!(host_before, host_after);
+        app.shutdown().await;
+        let _ = tokio::fs::remove_dir_all(temp).await;
     }
 
     #[test]

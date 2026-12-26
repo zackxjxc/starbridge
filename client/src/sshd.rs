@@ -118,6 +118,10 @@ pub async fn load_or_create_client_key(root: &Path) -> anyhow::Result<(PathBuf, 
     Ok((key_path, normalized))
 }
 
+pub async fn remove_client_key(root: &Path) {
+    let _ = tokio::fs::remove_file(root.join(CLIENT_KEY_FILE)).await;
+}
+
 pub async fn remove_keys(root: &Path) {
     let _ = tokio::fs::remove_file(root.join(HOST_KEY_FILE)).await;
     let _ = tokio::fs::remove_file(root.join(CLIENT_KEY_FILE)).await;
@@ -225,6 +229,7 @@ impl server::Server for StarBridgeSshServer {
             pty_specs: HashMap::new(),
             ptys: HashMap::new(),
             exec_stdin: HashMap::new(),
+            exec_cancels: HashMap::new(),
         }
     }
 }
@@ -232,6 +237,7 @@ impl server::Server for StarBridgeSshServer {
 struct PtySession {
     master: Arc<StdMutex<Box<dyn MasterPty + Send>>>,
     writer: Arc<StdMutex<Box<dyn Write + Send>>>,
+    child: Arc<StdMutex<Box<dyn portable_pty::Child + Send + Sync>>>,
 }
 
 struct SshSessionHandler {
@@ -242,12 +248,65 @@ struct SshSessionHandler {
     pty_specs: HashMap<ChannelId, (String, PtySize)>,
     ptys: HashMap<ChannelId, PtySession>,
     exec_stdin: HashMap<ChannelId, tokio::process::ChildStdin>,
+    exec_cancels: HashMap<ChannelId, oneshot::Sender<()>>,
+}
+
+impl SshSessionHandler {
+    fn cleanup_channel(&mut self, channel: ChannelId) {
+        self.channels.remove(&channel);
+        self.sftp_channels.remove(&channel);
+        self.pty_specs.remove(&channel);
+        self.exec_stdin.remove(&channel);
+        if let Some(cancel_tx) = self.exec_cancels.remove(&channel) {
+            let _ = cancel_tx.send(());
+        }
+        if let Some(pty) = self.ptys.remove(&channel) {
+            if let Ok(mut child) = pty.child.lock() {
+                let _ = child.kill();
+            }
+        }
+    }
 }
 
 impl Drop for SshSessionHandler {
     fn drop(&mut self) {
         self.active_sessions.fetch_sub(1, AtomicOrdering::AcqRel);
+        for (_, cancel_tx) in self.exec_cancels.drain() {
+            let _ = cancel_tx.send(());
+        }
+        for (_, pty) in self.ptys.drain() {
+            if let Ok(mut child) = pty.child.lock() {
+                let _ = child.kill();
+            }
+        }
     }
+}
+
+#[cfg(unix)]
+fn kill_exec_process_tree(pid: u32) {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    if let Ok(pgid) = i32::try_from(pid) {
+        if pgid > 0 {
+            unsafe {
+                let _ = kill(-pgid, 9);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn kill_exec_process_tree(pid: u32) {
+    // 仅在 SSH 异常断开时终止子进程树；正常退出不销毁后台有意拉起的守护进程，与 Unix 行为一致。
+    let mut cmd = std::process::Command::new("taskkill.exe");
+    cmd.args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let _ = cmd.status();
 }
 
 fn default_home_dir() -> PathBuf {
@@ -453,11 +512,15 @@ impl server::Handler for SshSessionHandler {
             return Ok(());
         };
 
+        let child_shared: Arc<StdMutex<Box<dyn portable_pty::Child + Send + Sync>>> =
+            Arc::new(StdMutex::new(child));
+
         self.ptys.insert(
             channel,
             PtySession {
                 master: Arc::new(StdMutex::new(pair.master)),
                 writer: Arc::new(StdMutex::new(writer)),
+                child: child_shared.clone(),
             },
         );
         let _ = session.channel_success(channel);
@@ -466,6 +529,7 @@ impl server::Handler for SshSessionHandler {
         let rt = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
             let mut buf = [0u8; 4096];
+            let mut send_failed = false;
             while let Ok(n) = reader.read(&mut buf) {
                 if n == 0 {
                     break;
@@ -474,14 +538,19 @@ impl server::Handler for SshSessionHandler {
                     .block_on(handle.data(channel, buf[..n].to_vec()))
                     .is_err()
                 {
+                    send_failed = true;
                     break;
                 }
             }
-            let code = child
-                .wait()
-                .ok()
-                .map(|s| s.exit_code())
-                .unwrap_or(0);
+            drop(reader);
+            let code = if let Ok(mut guard) = child_shared.lock() {
+                if send_failed {
+                    let _ = guard.kill();
+                }
+                guard.wait().ok().map(|s| s.exit_code()).unwrap_or(0)
+            } else {
+                0
+            };
             let _ = rt.block_on(handle.exit_status_request(channel, code));
             let _ = rt.block_on(handle.eof(channel));
             let _ = rt.block_on(handle.close(channel));
@@ -503,6 +572,10 @@ impl server::Handler for SshSessionHandler {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
 
         let mut child = match cmd.spawn() {
             Ok(child) => child,
@@ -512,12 +585,15 @@ impl server::Handler for SshSessionHandler {
                 return Ok(());
             }
         };
+        let child_pid = child.id();
 
         if let Some(stdin) = child.stdin.take() {
             self.exec_stdin.insert(channel, stdin);
         }
         let mut stdout = child.stdout.take();
         let mut stderr = child.stderr.take();
+        let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+        self.exec_cancels.insert(channel, cancel_tx);
 
         let _ = session.channel_success(channel);
         let handle = session.handle();
@@ -561,18 +637,42 @@ impl server::Handler for SshSessionHandler {
                 }
             });
 
-            let exit_code = child
-                .wait()
-                .await
-                .ok()
-                .and_then(|s| s.code())
-                .map(|c| c as u32)
-                .unwrap_or(1);
-            let _ = out_task.await;
-            let _ = err_task.await;
-            let _ = handle.exit_status_request(channel, exit_code).await;
-            let _ = handle.eof(channel).await;
-            let _ = handle.close(channel).await;
+            tokio::select! {
+                _ = cancel_rx => {
+                    if let Some(pid) = child_pid {
+                        kill_exec_process_tree(pid);
+                    }
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    out_task.abort();
+                    err_task.abort();
+                }
+                status_res = child.wait() => {
+                    let exit_code = status_res
+                        .ok()
+                        .and_then(|s| s.code())
+                        .map(|c| c as u32)
+                        .unwrap_or(1);
+                    let mut out_handle = out_task;
+                    let mut err_handle = err_task;
+                    // 若后台孙进程继承了 stdout/stderr 写端，限制最多等待 200ms 排空缓冲即果断结束，防止命令永久挂死。
+                    if tokio::time::timeout(Duration::from_millis(200), &mut out_handle)
+                        .await
+                        .is_err()
+                    {
+                        out_handle.abort();
+                    }
+                    if tokio::time::timeout(Duration::from_millis(200), &mut err_handle)
+                        .await
+                        .is_err()
+                    {
+                        err_handle.abort();
+                    }
+                    let _ = handle.exit_status_request(channel, exit_code).await;
+                    let _ = handle.eof(channel).await;
+                    let _ = handle.close(channel).await;
+                }
+            }
         });
 
         Ok(())
@@ -636,11 +736,7 @@ impl server::Handler for SshSessionHandler {
         channel: ChannelId,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        self.channels.remove(&channel);
-        self.sftp_channels.remove(&channel);
-        self.pty_specs.remove(&channel);
-        self.ptys.remove(&channel);
-        self.exec_stdin.remove(&channel);
+        self.cleanup_channel(channel);
         Ok(())
     }
 }
@@ -1129,6 +1225,108 @@ mod tests {
             .await
             .unwrap();
         assert!(!denied.status.success());
+
+        sshd.stop();
+        let _ = tokio::fs::remove_dir_all(&root).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sshd_disconnect_kills_remote_exec_and_background_subshell_does_not_hang() {
+        let ssh_bin = crate::mcp::locate_system_ssh();
+        if crate::account::ensure_system_ssh_available(&ssh_bin).is_err() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("starbridge-sshd-leak-{}", uuid::Uuid::new_v4()));
+        let (key_path, pubkey) = load_or_create_client_key(&root).await.unwrap();
+        let mut allowed = HashSet::new();
+        allowed.insert(pubkey);
+        let mut sshd = EmbeddedSshd::start(&root, "127.0.0.1:0".parse().unwrap(), allowed)
+            .await
+            .unwrap();
+        let port = sshd.listen_addr().port();
+
+        let bg_res = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::process::Command::new(&ssh_bin)
+                .args([
+                    "-p",
+                    &port.to_string(),
+                    "-i",
+                    &key_path.to_string_lossy(),
+                    "-o",
+                    "IdentitiesOnly=yes",
+                    "-o",
+                    "BatchMode=yes",
+                    "-o",
+                    "StrictHostKeyChecking=no",
+                    "-o",
+                    "UserKnownHostsFile=/dev/null",
+                    "starbridge@127.0.0.1",
+                    "sleep 15 & echo BG_DONE",
+                ])
+                .output(),
+        )
+        .await
+        .expect("spawning a background daemon over ssh exec should not hang until timeout")
+        .unwrap();
+        assert!(bg_res.status.success());
+        assert!(String::from_utf8_lossy(&bg_res.stdout).contains("BG_DONE"));
+
+        let pid_file = root.join("remote_child.pid");
+        let remote_cmd = format!("echo $$ > '{}' && exec sleep 30", pid_file.display());
+        let mut ssh_child = tokio::process::Command::new(&ssh_bin)
+            .args([
+                "-p",
+                &port.to_string(),
+                "-i",
+                &key_path.to_string_lossy(),
+                "-o",
+                "IdentitiesOnly=yes",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "StrictHostKeyChecking=no",
+                "-o",
+                "UserKnownHostsFile=/dev/null",
+                "starbridge@127.0.0.1",
+                &remote_cmd,
+            ])
+            .spawn()
+            .unwrap();
+
+        let mut remote_pid: Option<i32> = None;
+        for _ in 0..30 {
+            if let Ok(raw) = tokio::fs::read_to_string(&pid_file).await {
+                if let Ok(parsed) = raw.trim().parse::<i32>() {
+                    remote_pid = Some(parsed);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let pid = remote_pid.expect("remote pid file should be created");
+        let _ = ssh_child.kill().await;
+        let _ = ssh_child.wait().await;
+
+        let mut exited = false;
+        for _ in 0..20 {
+            let alive = std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .status()
+                .is_ok_and(|s| s.success());
+            if !alive {
+                exited = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if !exited {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &pid.to_string()])
+                .status();
+        }
+        assert!(exited, "remote exec child pid {pid} leaked after ssh disconnect");
 
         sshd.stop();
         let _ = tokio::fs::remove_dir_all(&root).await;

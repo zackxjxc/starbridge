@@ -20,6 +20,7 @@
     authTouchedUrl: false,
     authTouchedUser: false,
     errorSource: '',
+    dismissedBackendError: '',
     busy: false,
     pinging: false,
     updating: false,
@@ -407,7 +408,10 @@
     const s = ui.state;
     const selfDev = s.self_device;
     const [badgeCls, badgeLabel] = networkBadge(s.network_state);
-    const errText = (ui.errorSource || s.last_error) ? i18n.message(ui.errorSource || s.last_error) : '';
+    if (!s.last_error) ui.dismissedBackendError = '';
+    const visibleBackendErr = (s.last_error && s.last_error !== ui.dismissedBackendError) ? s.last_error : '';
+    const activeErr = ui.errorSource || visibleBackendErr;
+    const errText = activeErr ? i18n.message(activeErr) : '';
     const editingSelf = ui.editingPeer === selfDev.peer_name;
 
     const hasOnlinePeers = s.peers.some((p) => p.online);
@@ -735,6 +739,9 @@
       render();
     } else if (action === 'dismiss-error') {
       ui.errorSource = '';
+      if (ui.state && ui.state.last_error) {
+        ui.dismissedBackendError = ui.state.last_error;
+      }
       render();
     } else if (action === 'apply-update') {
       if (ui.updating) return;
@@ -968,7 +975,7 @@
   }
 
   async function refreshState() {
-    if (ui.busy || ui.editingPeer || ui.updateConfirm || isEditingInput()) return;
+    if (ui.busy || ui.updating || ui.pinging || ui.editingPeer || ui.updateConfirm || ui.settingsOpen || ui.menuOpen || isEditingInput()) return;
     if (ui.state && !ui.state.logged_in) return;
     try {
       const snap = await callBackend('client_state');

@@ -77,6 +77,7 @@ pub struct PreparedUpdate {
     pub needs_elevation: bool,
     pub install_dir: PathBuf,
     pub staging_dir: Option<PathBuf>,
+    pub cleanup_dir: Option<PathBuf>,
 }
 
 impl PreparedUpdate {
@@ -173,12 +174,19 @@ pub fn can_write_install_dir(install_dir: &Path) -> bool {
     }
 }
 
-/// 启动时顺手清理上一次原地预替换残留的 `*.old.*` 备份文件或目录（删不掉则静默跳过，留待下次清理）。
+/// 启动时顺手清理上一次原地替换残留的 `*.old.*` 备份文件或目录（删不掉则静默跳过，留待下次清理）。
 pub fn cleanup_old_update_files(install_dir: &Path) {
+    cleanup_old_update_files_except(install_dir, None);
+}
+
+fn cleanup_old_update_files_except(install_dir: &Path, keep_ts: Option<u64>) {
+    let keep_suffix = keep_ts.map(|ts| format!(".old.{ts}"));
     let mut dirs_to_scan = vec![
         install_dir.to_path_buf(),
         install_dir.join("bin"),
         install_dir.join("runtime"),
+        install_dir.join("licenses"),
+        install_dir.join("licenses").join("tailscale"),
     ];
     if install_dir
         .extension()
@@ -197,6 +205,11 @@ pub fn cleanup_old_update_files(install_dir: &Path) {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
             if name_str.contains(".old.") {
+                if let Some(ref keep) = keep_suffix {
+                    if name_str.ends_with(keep) {
+                        continue;
+                    }
+                }
                 let path = entry.path();
                 if path.is_dir() {
                     let _ = fs::remove_dir_all(&path);
@@ -253,6 +266,25 @@ pub fn extract_zip_archive(zip_path: &Path, dest_dir: &Path) -> anyhow::Result<(
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent)?;
             }
+            #[cfg(unix)]
+            if entry
+                .unix_mode()
+                .is_some_and(|m| (m & 0o170000) == 0o120000)
+            {
+                let mut target_str = String::new();
+                entry.read_to_string(&mut target_str)?;
+                let target_path = Path::new(target_str.trim());
+                let escapes = target_path.is_absolute()
+                    || target_path
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir));
+                if !target_str.trim().is_empty() && !escapes {
+                    let _ = fs::remove_file(&out_path);
+                    std::os::unix::fs::symlink(target_path, &out_path)?;
+                    continue;
+                }
+            }
+
             let mut out_file = fs::File::create(&out_path)?;
             io::copy(&mut entry, &mut out_file)?;
             #[cfg(unix)]
@@ -323,7 +355,21 @@ pub fn apply_staged_update(payload_root: &Path, install_dir: &Path) -> anyhow::R
 
     fs::create_dir_all(install_dir)?;
     let mut replaced = 0usize;
-    replace_dir_contents(payload_root, install_dir, ts, &mut replaced)?;
+    let mut applied: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    if let Err(err) = replace_dir_contents(payload_root, install_dir, ts, &mut replaced, &mut applied) {
+        // 中途任何文件替换失败时逆序回滚所有已改动文件，防止安装目录半残损坏。
+        for (dst_path, backup_opt) in applied.into_iter().rev() {
+            let _ = fs::remove_file(&dst_path);
+            if let Some(backup_path) = backup_opt {
+                if backup_path.exists() {
+                    let _ = fs::rename(&backup_path, &dst_path);
+                }
+            }
+        }
+        return Err(err);
+    }
+    // 替换成功后顺手清理此前历次升级遗留的旧 .old.* 文件（保留本次刚产生的 .old.<ts> 给正在退出的旧进程）。
+    cleanup_old_update_files_except(install_dir, Some(ts));
     Ok(replaced)
 }
 
@@ -332,6 +378,7 @@ fn replace_dir_contents(
     dst_dir: &Path,
     ts: u64,
     replaced: &mut usize,
+    applied: &mut Vec<(PathBuf, Option<PathBuf>)>,
 ) -> anyhow::Result<()> {
     for entry in fs::read_dir(src_dir)? {
         let entry = entry?;
@@ -339,10 +386,11 @@ fn replace_dir_contents(
         let dst_path = dst_dir.join(entry.file_name());
         if src_path.is_dir() {
             fs::create_dir_all(&dst_path)?;
-            replace_dir_contents(&src_path, &dst_path, ts, replaced)?;
+            replace_dir_contents(&src_path, &dst_path, ts, replaced, applied)?;
             continue;
         }
         // 内容完全相同则跳过，例如 tailscaled.exe 未升级时零触碰
+        let mut backup_opt = None;
         if dst_path.is_file() {
             if let (Ok(src_sha), Ok(dst_sha)) = (sha256_file(&src_path), sha256_file(&dst_path)) {
                 if src_sha == dst_sha {
@@ -358,7 +406,9 @@ fn replace_dir_contents(
             );
             let backup_path = dst_path.with_file_name(backup_name);
             fs::rename(&dst_path, &backup_path)?;
+            backup_opt = Some(backup_path);
         }
+        applied.push((dst_path.clone(), backup_opt));
         fs::copy(&src_path, &dst_path)?;
         #[cfg(unix)]
         if let Ok(meta) = fs::metadata(&src_path) {
@@ -902,13 +952,16 @@ where
 
     let mut fetched: Vec<(usize, String, String, bool, UpdateManifest, UpdateAsset)> = Vec::new();
     let mut last_err: Option<anyhow::Error> = None;
+    let mut any_up_to_date = false;
     while let Some(joined) = fetch_set.join_next().await {
         if let Ok((order, source_name, manifest_url, via_proxy, res)) = joined {
             match res {
                 Ok(Some((manifest, asset))) => {
                     fetched.push((order, source_name, manifest_url, via_proxy, manifest, asset));
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    any_up_to_date = true;
+                }
                 Err(err) => {
                     last_err = Some(err);
                 }
@@ -917,10 +970,24 @@ where
     }
 
     if fetched.is_empty() {
+        if any_up_to_date {
+            return Ok(None);
+        }
         if let Some(err) = last_err {
             return Err(err);
         }
         return Ok(None);
+    }
+
+    // 仅保留所有可用更新源中版本号最高的赛道参与测速，防止缓存滞后的快源把旧版本盖过慢源的新版本。
+    if let Some(best_ver) = fetched
+        .iter()
+        .filter_map(|(_, _, _, _, m, _)| starbridge_protocol::parse_semver_triple(&m.version))
+        .max()
+    {
+        fetched.retain(|(_, _, _, _, m, _)| {
+            starbridge_protocol::parse_semver_triple(&m.version) == Some(best_ver)
+        });
     }
 
     fetched.sort_by_key(|(order, _, _, via_proxy, _, _)| (*order, *via_proxy));
@@ -1073,12 +1140,14 @@ where
             });
         }
         let actual_sha = sha256_bytes(&bytes);
-        if !asset.sha256.is_empty() && !actual_sha.eq_ignore_ascii_case(&asset.sha256) {
+        let valid_expected_sha =
+            asset.sha256.len() == 64 && asset.sha256.bytes().all(|b| b.is_ascii_hexdigit());
+        if !valid_expected_sha || !actual_sha.eq_ignore_ascii_case(&asset.sha256) {
             tracing::warn!(
                 source = %source_name,
                 expected = %asset.sha256,
                 actual = %actual_sha,
-                "更新包 SHA-256 校验失败，已拒绝使用"
+                "更新包 SHA-256 校验失败或清单缺少有效哈希，已拒绝使用"
             );
             download_err = Some(anyhow::anyhow!("更新包 SHA-256 校验失败"));
             continue;
@@ -1114,6 +1183,7 @@ where
                 needs_elevation: false,
                 install_dir: install_dir.to_path_buf(),
                 staging_dir: None,
+                cleanup_dir: None,
             }));
         }
 
@@ -1129,6 +1199,7 @@ where
             needs_elevation: true,
             install_dir: install_dir.to_path_buf(),
             staging_dir: Some(payload_root),
+            cleanup_dir: Some(staging_dir),
         }));
     }
 
@@ -1355,24 +1426,34 @@ fn run_windows_uac_apply(
     Ok(())
 }
 
+/// 生成 macOS 提权升级原子切换脚本：先用 `ditto` 拷入同目录临时包，再毫秒级双 `mv` 交换（失败自动回滚），
+/// 并在提权上下文中顺手清理本次与历史 `.old.*` 残留。
+pub fn build_macos_admin_apply_script(
+    staging_dir: &Path,
+    install_dir: &Path,
+    backup: &Path,
+    new_tmp: &Path,
+) -> String {
+    let escape_sh = |p: &Path| p.to_string_lossy().replace('\'', "'\\''");
+    let stg = escape_sh(staging_dir);
+    let inst = escape_sh(install_dir);
+    let bak = escape_sh(backup);
+    let tmp = escape_sh(new_tmp);
+    format!(
+        "rm -rf '{tmp}' && ditto '{stg}' '{tmp}' && mv '{inst}' '{bak}' && (mv '{tmp}' '{inst}' || {{ mv '{bak}' '{inst}'; rm -rf '{tmp}'; exit 1; }}) && rm -rf '{bak}' '{inst}'.old.*"
+    )
+}
+
 #[cfg(target_os = "macos")]
 fn run_macos_admin_apply(staging_dir: &Path, install_dir: &Path) -> anyhow::Result<()> {
     let ts = now_unix();
-    let backup = install_dir.with_file_name(format!(
-        "{}.old.{ts}",
-        install_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("StarBridge.app")
-    ));
-    let escape_sh = |p: &Path| p.to_string_lossy().replace('\'', "'\\''");
-    let shell_cmd = format!(
-        "mv '{}' '{}' && cp -R '{}' '{}'",
-        escape_sh(install_dir),
-        escape_sh(&backup),
-        escape_sh(staging_dir),
-        escape_sh(install_dir),
-    );
+    let app_name = install_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("StarBridge.app");
+    let backup = install_dir.with_file_name(format!("{app_name}.old.{ts}"));
+    let new_tmp = install_dir.with_file_name(format!("{app_name}.new.{ts}"));
+    let shell_cmd = build_macos_admin_apply_script(staging_dir, install_dir, &backup, &new_tmp);
     let apple_script = format!(
         "do shell script \"{}\" with administrator privileges",
         shell_cmd.replace('\\', "\\\\").replace('"', "\\\"")
@@ -1776,6 +1857,194 @@ mod tests {
             fs::read(install_dir.join("starbridge-client.exe")).unwrap(),
             b"new-v0.3.5-fast"
         );
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[tokio::test]
+    async fn empty_sha256_manifest_is_rejected() {
+        let temp = std::env::temp_dir().join(format!("starbridge-emptysha-{}", uuid::Uuid::new_v4()));
+        let install_dir = temp.join("install");
+        let data_root = temp.join("data");
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::create_dir_all(&data_root).unwrap();
+        fs::write(install_dir.join("starbridge-client.exe"), b"old-v0.3.4").unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let zip_bytes = build_test_zip(&[("starbridge-client.exe", b"unsigned-evil")]);
+        let manifest = UpdateManifest {
+            version: "0.3.5".into(),
+            published_at: String::new(),
+            notes: String::new(),
+            platforms: HashMap::from([(
+                "windows-x86_64".into(),
+                UpdateAsset {
+                    filename: "emptysha.zip".into(),
+                    sha256: String::new(),
+                    size: zip_bytes.len() as u64,
+                    url: format!("{base_url}/emptysha.zip"),
+                },
+            )]),
+        };
+        let router = Router::new()
+            .route("/latest.json", get(move || async move { axum::Json(manifest.clone()) }))
+            .route("/emptysha.zip", get(move || { let z = zip_bytes.clone(); async move { z } }));
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+
+        let res = check_and_prepare_update_with_options(
+            &reqwest::Client::new(),
+            "0.3.4",
+            "windows-x86_64",
+            &[("github".into(), format!("{base_url}/latest.json"))],
+            &data_root,
+            &install_dir,
+            true,
+            |_| {},
+        )
+        .await;
+        assert!(res.is_err(), "manifest with empty sha256 must be rejected");
+        assert_eq!(
+            fs::read(install_dir.join("starbridge-client.exe")).unwrap(),
+            b"old-v0.3.4"
+        );
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn apply_staged_update_rolls_back_all_files_on_midway_failure_and_builds_safe_macos_script() {
+        let temp = std::env::temp_dir().join(format!("starbridge-rollback-{}", uuid::Uuid::new_v4()));
+        let install_dir = temp.join("install");
+        let payload_dir = temp.join("payload");
+        fs::create_dir_all(install_dir.join("bin")).unwrap();
+        fs::create_dir_all(payload_dir.join("bin")).unwrap();
+        fs::write(install_dir.join("a_client.exe"), b"old-client").unwrap();
+        fs::create_dir_all(install_dir.join("bin/z_mcp.exe")).unwrap();
+        fs::write(install_dir.join("bin/z_mcp.exe/lock"), b"blocker").unwrap();
+
+        fs::write(payload_dir.join("a_client.exe"), b"new-client").unwrap();
+        fs::write(payload_dir.join("bin/z_mcp.exe"), b"new-mcp").unwrap();
+
+        let err = apply_staged_update(&payload_dir, &install_dir).unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert_eq!(
+            fs::read(install_dir.join("a_client.exe")).unwrap(),
+            b"old-client",
+            "first replaced file must be rolled back when a subsequent file fails"
+        );
+
+        let script = build_macos_admin_apply_script(
+            Path::new("/tmp/stg/StarBridge.app"),
+            Path::new("/Applications/StarBridge.app"),
+            Path::new("/Applications/StarBridge.app.old.123"),
+            Path::new("/Applications/StarBridge.app.new.123"),
+        );
+        assert!(script.contains("ditto"));
+        assert!(script.contains("mv '/Applications/StarBridge.app.old.123' '/Applications/StarBridge.app'"));
+        assert!(script.contains("rm -rf '/Applications/StarBridge.app.old.123' '/Applications/StarBridge.app'.old.*"));
+        let _ = fs::remove_dir_all(temp);
+    }
+
+    #[tokio::test]
+    async fn multi_track_prefers_highest_version_and_ignores_other_source_error_when_up_to_date() {
+        let temp = std::env::temp_dir().join(format!("starbridge-ver-race-{}", uuid::Uuid::new_v4()));
+        let install_dir = temp.join("install");
+        let data_root = temp.join("data");
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::create_dir_all(&data_root).unwrap();
+        fs::write(install_dir.join("starbridge-client.exe"), b"old-v0.3.5").unwrap();
+
+        let old_zip = build_test_zip(&[("starbridge-client.exe", b"older-v0.3.6")]);
+        let old_sha = sha256_bytes(&old_zip);
+        let new_zip = build_test_zip(&[("starbridge-client.exe", b"newer-v0.3.7")]);
+        let new_sha = sha256_bytes(&new_zip);
+
+        let fast_old_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fast_old_base = format!("http://{}", fast_old_listener.local_addr().unwrap());
+        let fast_old_manifest = UpdateManifest {
+            version: "0.3.6".into(),
+            published_at: String::new(),
+            notes: String::new(),
+            platforms: HashMap::from([(
+                "windows-x86_64".into(),
+                UpdateAsset {
+                    filename: "v036.zip".into(),
+                    sha256: old_sha,
+                    size: old_zip.len() as u64,
+                    url: format!("{fast_old_base}/v036.zip"),
+                },
+            )]),
+        };
+        let r1 = Router::new()
+            .route("/latest.json", get(move || async move { axum::Json(fast_old_manifest.clone()) }))
+            .route("/v036.zip", get(move || { let d = old_zip.clone(); async move { d } }));
+        tokio::spawn(async move { axum::serve(fast_old_listener, r1).await.unwrap(); });
+
+        let slow_new_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_new_base = format!("http://{}", slow_new_listener.local_addr().unwrap());
+        let slow_new_manifest = UpdateManifest {
+            version: "0.3.7".into(),
+            published_at: String::new(),
+            notes: String::new(),
+            platforms: HashMap::from([(
+                "windows-x86_64".into(),
+                UpdateAsset {
+                    filename: "v037.zip".into(),
+                    sha256: new_sha,
+                    size: new_zip.len() as u64,
+                    url: format!("{slow_new_base}/v037.zip"),
+                },
+            )]),
+        };
+        let r2 = Router::new()
+            .route("/latest.json", get(move || async move { axum::Json(slow_new_manifest.clone()) }))
+            .route("/v037.zip", get(move || {
+                let d = new_zip.clone();
+                async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    d
+                }
+            }));
+        tokio::spawn(async move { axum::serve(slow_new_listener, r2).await.unwrap(); });
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let prepared = check_and_prepare_update_with_routes(
+            &http,
+            None,
+            "0.3.5",
+            "windows-x86_64",
+            &[
+                ("server".into(), format!("{fast_old_base}/latest.json")),
+                ("github".into(), format!("{slow_new_base}/latest.json")),
+            ],
+            &data_root,
+            &install_dir,
+            true,
+            |_| {},
+        )
+        .await
+        .unwrap()
+        .expect("should prepare update");
+        assert_eq!(prepared.version, "0.3.7");
+
+        let res_up_to_date = check_and_prepare_update_with_routes(
+            &http,
+            None,
+            "0.3.6",
+            "windows-x86_64",
+            &[
+                ("server".into(), format!("{fast_old_base}/latest.json")),
+                ("github".into(), format!("{fast_old_base}/nonexistent-404")),
+            ],
+            &data_root,
+            &install_dir,
+            true,
+            |_| {},
+        )
+        .await;
+        assert!(matches!(res_up_to_date, Ok(None)));
         let _ = fs::remove_dir_all(temp);
     }
 }

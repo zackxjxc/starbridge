@@ -68,7 +68,8 @@ pub fn validate_ssh_user_token(ssh_user: &str) -> anyhow::Result<String> {
     let trimmed = ssh_user.trim();
     anyhow::ensure!(!trimmed.is_empty(), "SSH 用户名不能为空");
     anyhow::ensure!(
-        trimmed.chars().count() <= 64
+        !trimmed.starts_with('-')
+            && trimmed.chars().count() <= 64
             && !trimmed
                 .chars()
                 .any(|c| c.is_control() || matches!(c, '\'' | '"' | '`' | '$' | ';' | '&' | '|' | ' ')),
@@ -83,16 +84,28 @@ pub fn build_single_device_ssh_command(
     identity_file: &Path,
     peer_name: &str,
 ) -> anyhow::Result<String> {
-    let clean_peer = crate::identity::sanitize_peer_name(peer_name)
+    let clean_peer = crate::identity::sanitize_dns_label(peer_name)
         .ok_or_else(|| anyhow::anyhow!("无效的目标节点标识: {peer_name}"))?;
     let proxy_opt = crate::mcp::build_proxy_command_option(mcp_exe, custom_data_dir);
-    let quoted_proxy = format!("'{}'", proxy_opt.replace('\'', "'\\''"));
     let key_str = identity_file.to_string_lossy();
     let port = starbridge_protocol::EMBEDDED_SSH_PORT;
     let user = starbridge_protocol::EMBEDDED_SSH_USER;
-    Ok(format!(
-        "ssh -p {port} -i \"{key_str}\" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o {quoted_proxy} {user}@{clean_peer}"
-    ))
+    #[cfg(windows)]
+    {
+        let escaped_proxy = proxy_opt.replace('"', "\\\"");
+        Ok(format!(
+            "ssh -p {port} -i \"{key_str}\" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o \"{escaped_proxy}\" {user}@{clean_peer}"
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        let sh_single = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+        Ok(format!(
+            "ssh -p {port} -i {} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o {} {user}@{clean_peer}",
+            sh_single(&key_str),
+            sh_single(&proxy_opt),
+        ))
+    }
 }
 
 /// 检查系统原生 `ssh` 可执行文件是否存在（仅在用户发起 SSH/MCP 调用时按需检查，绝不常驻自检）。
@@ -163,6 +176,15 @@ pub fn build_macos_applescript_command(
         .replace('"', "\\\"")
 }
 
+/// 生成固定常量的 PowerShell 启动脚本（路径与代理参数均通过子进程环境变量传入，零引号/空格转义风险、零 Base64 误报），
+/// 同时兼容 PowerShell 5.1 与 PowerShell 7+ 对原生程序参数内嵌双引号的不同转义行为。
+pub fn build_powershell_env_ssh_script() -> String {
+    let port = starbridge_protocol::EMBEDDED_SSH_PORT;
+    format!(
+        "$p = $env:SB_SSH_PROXY; if ($PSVersionTable.PSVersion.Major -lt 7) {{ $p = $p -replace '\"', '\\\"' }}; & $env:SB_SSH_EXE -p {port} -i $env:SB_SSH_KEY -o 'IdentitiesOnly=yes' -o 'StrictHostKeyChecking=accept-new' -o $p $env:SB_SSH_DEST"
+    )
+}
+
 /// Launch the native OS terminal running `ssh` routed through `starbridge-mcp proxy %h %p`.
 pub fn launch_system_ssh_terminal(
     ssh_exe: &Path,
@@ -172,7 +194,7 @@ pub fn launch_system_ssh_terminal(
     display_name: &str,
     peer_name: &str,
 ) -> anyhow::Result<()> {
-    let clean_peer = crate::identity::sanitize_peer_name(peer_name)
+    let clean_peer = crate::identity::sanitize_dns_label(peer_name)
         .ok_or_else(|| anyhow::anyhow!("无效的目标节点标识: {peer_name}"))?;
     let safe_title: String = display_name
         .chars()
@@ -183,38 +205,44 @@ pub fn launch_system_ssh_terminal(
 
     #[cfg(windows)]
     {
-        let ps_cmd = build_powershell_ssh_command(
-            ssh_exe,
-            mcp_exe,
-            custom_data_dir,
-            identity_file,
-            &clean_peer,
-        );
+        let proxy_opt = crate::mcp::build_proxy_command_option(mcp_exe, custom_data_dir);
+        let destination = format!("{}@{clean_peer}", starbridge_protocol::EMBEDDED_SSH_USER);
 
-        // Prefer Windows Terminal (`wt.exe`) when installed; fall back to `powershell.exe` or `cmd.exe`.
+        // 优先由 Windows Terminal 直接以原生参数数组拉起 ssh.exe，彻底绕过 PowerShell 5.1 二次引号解析。
         let wt_spawned = std::process::Command::new("wt.exe")
-            .args([
-                "--title",
-                &title,
-                "powershell.exe",
-                "-NoLogo",
-                "-NoExit",
-                "-Command",
-                &ps_cmd,
-            ])
+            .arg("--title")
+            .arg(&title)
+            .arg("--")
+            .arg(ssh_exe)
+            .arg("-p")
+            .arg(starbridge_protocol::EMBEDDED_SSH_PORT.to_string())
+            .arg("-i")
+            .arg(identity_file)
+            .arg("-o")
+            .arg("IdentitiesOnly=yes")
+            .arg("-o")
+            .arg("StrictHostKeyChecking=accept-new")
+            .arg("-o")
+            .arg(&proxy_opt)
+            .arg(&destination)
             .spawn();
         if wt_spawned.is_ok() {
             return Ok(());
         }
 
+        // 回退 PowerShell 时通过子进程环境变量传递所有动态路径与代理参数，避免命令行引号拼接与 Base64 杀软误报。
+        let ps_script = build_powershell_env_ssh_script();
         let ps_spawned = std::process::Command::new("powershell.exe")
-            .args(["-NoLogo", "-NoExit", "-Command", &ps_cmd])
+            .args(["-NoLogo", "-NoExit", "-Command", &ps_script])
+            .env("SB_SSH_EXE", ssh_exe)
+            .env("SB_SSH_KEY", identity_file)
+            .env("SB_SSH_PROXY", &proxy_opt)
+            .env("SB_SSH_DEST", &destination)
             .spawn();
         if ps_spawned.is_ok() {
             return Ok(());
         }
 
-        let proxy_opt = crate::mcp::build_proxy_command_option(mcp_exe, custom_data_dir);
         std::process::Command::new("cmd.exe")
             .arg("/k")
             .arg(ssh_exe)
@@ -227,8 +255,8 @@ pub fn launch_system_ssh_terminal(
             .arg("-o")
             .arg("StrictHostKeyChecking=accept-new")
             .arg("-o")
-            .arg(proxy_opt)
-            .arg(format!("{}@{clean_peer}", starbridge_protocol::EMBEDDED_SSH_USER))
+            .arg(&proxy_opt)
+            .arg(&destination)
             .spawn()
             .map_err(|err| anyhow::anyhow!("无法唤起系统终端: {err}"))?;
         return Ok(());
@@ -341,6 +369,22 @@ mod tests {
         assert!(with_dir.ends_with(" starbridge@win-01"));
 
         assert!(build_single_device_ssh_command(mcp, None, key, "///").is_err());
+        // 已入网的在线 bogon 节点应允许生成连接命令，且路径中的 % 必须转义为 %%
+        let bogon_cmd = build_single_device_ssh_command(
+            Path::new("/opt/100%safe/starbridge-mcp"),
+            None,
+            key,
+            "bogon",
+        )
+        .unwrap();
+        assert!(bogon_cmd.contains("100%%safe"));
+        assert!(bogon_cmd.ends_with(" starbridge@bogon"));
+
+        // PowerShell 环境变量传参固定脚本校验（零动态路径拼接，兼容 PS 5.1）
+        let env_script = build_powershell_env_ssh_script();
+        assert!(env_script.contains("$env:SB_SSH_EXE"));
+        assert!(env_script.contains("$env:SB_SSH_PROXY"));
+        assert!(env_script.contains("PSVersion.Major -lt 7"));
     }
 
     #[test]

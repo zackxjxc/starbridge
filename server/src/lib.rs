@@ -589,33 +589,41 @@ async fn tailscale_bootstrap(
         }
 
         if let Some(existing) = account.device_profiles.get_mut(peer_name) {
-            let mut changed = false;
-            if existing.ssh_user.is_empty() && !ssh_user.is_empty() {
-                existing.ssh_user = ssh_user.to_string();
-                changed = true;
-            }
-            if !ssh_public_key.is_empty() && existing.ssh_public_key != ssh_public_key {
-                existing.ssh_public_key = ssh_public_key.to_string();
-                changed = true;
-            }
-            if !default_shell.is_empty() && existing.default_shell != default_shell {
-                existing.default_shell = default_shell.to_string();
-                changed = true;
-            }
-            if !arch.is_empty() && existing.arch != arch {
-                existing.arch = arch.to_string();
-                changed = true;
-            }
-            if !os_version.is_empty() && existing.os_version != os_version {
-                existing.os_version = os_version.to_string();
-                changed = true;
-            }
-            if !client_version.is_empty() && existing.client_version != client_version {
-                existing.client_version = client_version.to_string();
-                changed = true;
-            }
-            if changed {
-                existing.updated_at = now_unix();
+            let collides_with_other_registered_node = !existing.ssh_public_key.is_empty()
+                && !ssh_public_key.is_empty()
+                && existing.ssh_public_key != ssh_public_key
+                && active_node_names
+                    .as_ref()
+                    .is_some_and(|live| live.contains(peer_name));
+            if !collides_with_other_registered_node {
+                let mut changed = false;
+                if existing.ssh_user.is_empty() && !ssh_user.is_empty() {
+                    existing.ssh_user = ssh_user.to_string();
+                    changed = true;
+                }
+                if !ssh_public_key.is_empty() && existing.ssh_public_key != ssh_public_key {
+                    existing.ssh_public_key = ssh_public_key.to_string();
+                    changed = true;
+                }
+                if !default_shell.is_empty() && existing.default_shell != default_shell {
+                    existing.default_shell = default_shell.to_string();
+                    changed = true;
+                }
+                if !arch.is_empty() && existing.arch != arch {
+                    existing.arch = arch.to_string();
+                    changed = true;
+                }
+                if !os_version.is_empty() && existing.os_version != os_version {
+                    existing.os_version = os_version.to_string();
+                    changed = true;
+                }
+                if !client_version.is_empty() && existing.client_version != client_version {
+                    existing.client_version = client_version.to_string();
+                    changed = true;
+                }
+                if changed {
+                    existing.updated_at = now_unix();
+                }
             }
         } else {
             let mut existing_peers: Vec<&str> =
@@ -807,6 +815,52 @@ async fn delete_device(
     Ok(Json(DeviceProfilesResponse { profiles }))
 }
 
+fn validate_upstream_update_manifest(manifest: &UpdateManifest) -> Result<(), ApiError> {
+    let ver = manifest.version.trim();
+    if starbridge_protocol::parse_semver_triple(ver).is_none()
+        || ver != manifest.version
+        || ver.contains('/')
+        || ver.contains('\\')
+        || ver.contains("..")
+    {
+        return Err(ApiError::bad_gateway("上游更新清单版本号格式非法"));
+    }
+    for asset in manifest.platforms.values() {
+        let fname = asset.filename.trim();
+        let valid_sha =
+            asset.sha256.len() == 64 && asset.sha256.bytes().all(|b| b.is_ascii_hexdigit());
+        if fname.is_empty()
+            || fname != asset.filename
+            || fname.contains('/')
+            || fname.contains('\\')
+            || fname.contains("..")
+            || !valid_sha
+        {
+            return Err(ApiError::bad_gateway(
+                "上游更新清单包含非法文件名或缺失有效的 SHA-256 校验值",
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn prune_old_update_caches(update_cache_root: &std::path::Path, keep_version: &str) {
+    let Ok(mut entries) = tokio::fs::read_dir(update_cache_root).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        if entry.file_name().to_string_lossy() != keep_version {
+            let _ = tokio::fs::remove_dir_all(entry.path()).await;
+        }
+    }
+}
+
+fn sha256_hex_bytes(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(data);
+    digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
+}
+
 async fn fetch_cached_update_manifest(state: &AppState) -> Result<UpdateManifest, ApiError> {
     let now = now_unix();
     if let Some(cached) = state.update_cache.read().await.as_ref() {
@@ -830,6 +884,7 @@ async fn fetch_cached_update_manifest(state: &AppState) -> Result<UpdateManifest
         .json()
         .await
         .map_err(|err| ApiError::bad_gateway(format!("解析上游更新清单失败: {err}")))?;
+    validate_upstream_update_manifest(&manifest)?;
     *state.update_cache.write().await = Some(CachedUpdateManifest {
         manifest: manifest.clone(),
         fetched_at: now,
@@ -875,16 +930,38 @@ async fn download_update_asset(
         .join(&manifest.version);
     let cache_path = cache_dir.join(&asset.filename);
 
-    let bytes = if cache_path.is_file() {
-        tokio::fs::read(&cache_path)
-            .await
-            .map_err(ApiError::internal)?
+    let cached_hit = if cache_path.is_file() {
+        match tokio::fs::read(&cache_path).await {
+            Ok(data) if sha256_hex_bytes(&data).eq_ignore_ascii_case(&asset.sha256) => Some(data),
+            _ => {
+                // 磁盘缓存与最新清单 SHA-256 不一致（如同版本号重新发布）时自动失效重拉。
+                let _ = tokio::fs::remove_file(&cache_path).await;
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let bytes = if let Some(data) = cached_hit {
+        data
     } else {
         let _guard = state.update_download_lock.lock().await;
-        if cache_path.is_file() {
-            tokio::fs::read(&cache_path)
-                .await
-                .map_err(ApiError::internal)?
+        let locked_hit = if cache_path.is_file() {
+            match tokio::fs::read(&cache_path).await {
+                Ok(data) if sha256_hex_bytes(&data).eq_ignore_ascii_case(&asset.sha256) => {
+                    Some(data)
+                }
+                _ => {
+                    let _ = tokio::fs::remove_file(&cache_path).await;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(data) = locked_hit {
+            data
         } else {
             let resp = state
                 .update_http
@@ -902,16 +979,13 @@ async fn download_update_asset(
                 .bytes()
                 .await
                 .map_err(|err| ApiError::bad_gateway(format!("读取上游更新包失败: {err}")))?;
-            let actual_sha = {
-                use sha2::{Digest, Sha256};
-                let digest = Sha256::digest(&downloaded);
-                digest.iter().map(|b| format!("{b:02x}")).collect::<String>()
-            };
-            if !asset.sha256.is_empty() && !actual_sha.eq_ignore_ascii_case(&asset.sha256) {
+            let actual_sha = sha256_hex_bytes(&downloaded);
+            if !actual_sha.eq_ignore_ascii_case(&asset.sha256) {
                 return Err(ApiError::bad_gateway(
                     "上游更新包 SHA-256 校验失败，已拒绝缓存",
                 ));
             }
+            let update_cache_root = state.config.data_dir.join("update-cache");
             tokio::fs::create_dir_all(&cache_dir)
                 .await
                 .map_err(ApiError::internal)?;
@@ -922,6 +996,7 @@ async fn download_update_asset(
             tokio::fs::rename(&tmp_path, &cache_path)
                 .await
                 .map_err(ApiError::internal)?;
+            prune_old_update_caches(&update_cache_root, &manifest.version).await;
             downloaded.to_vec()
         }
     };
@@ -1592,6 +1667,159 @@ mod tests {
             .unwrap();
         assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
 
+        let _ = tokio::fs::remove_dir_all(temp).await;
+    }
+
+    #[tokio::test]
+    async fn unjoined_same_hostname_bootstrap_does_not_overwrite_existing_active_device_pubkey() {
+        let temp = std::env::temp_dir().join(format!("starbridge-srv-dup-{}", uuid::Uuid::new_v4()));
+        let (mock_hs, hs_url) = MockHeadscale::spawn("hs-secret", true).await;
+        let sb_url = spawn_starbridge(ServerConfig {
+            data_dir: temp.clone(),
+            headscale_api_url: hs_url,
+            headscale_control_url: "https://control.example.com".into(),
+            headscale_api_key: "hs-secret".into(),
+            allow_registration: true,
+        })
+        .await;
+        let client = reqwest::Client::new();
+
+        let auth: AuthResponse = client
+            .post(format!("{sb_url}/api/v1/auth/register"))
+            .json(&AuthRequest {
+                username: "zack".into(),
+                password: "strong-password".into(),
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        let key_a = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFirstOnlineMacKey";
+        let key_b = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAISecondNewMacKey";
+
+        client
+            .post(format!("{sb_url}/api/v1/tailscale/bootstrap"))
+            .bearer_auth(&auth.access_token)
+            .json(&TailscaleBootstrapRequest {
+                peer_name: "macbook-pro".into(),
+                raw_hostname: "MacBook-Pro".into(),
+                ssh_user: "starbridge".into(),
+                ssh_public_key: key_a.into(),
+                default_shell: "zsh".into(),
+                arch: "aarch64".into(),
+                os_version: "macOS 15.2".into(),
+                client_version: "0.3.5".into(),
+                request_pre_auth_key: true,
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+
+        {
+            let mut hs = mock_hs.inner.lock().await;
+            let (uid, uname) = hs.users[0].clone();
+            hs.nodes.push(MockNode {
+                id: 301,
+                user_id: uid,
+                user_name: uname,
+                name: "macbook-pro".into(),
+                given_name: "macbook-pro".into(),
+                online: true,
+            });
+        }
+
+        let boot_second: TailscaleBootstrapResponse = client
+            .post(format!("{sb_url}/api/v1/tailscale/bootstrap"))
+            .bearer_auth(&auth.access_token)
+            .json(&TailscaleBootstrapRequest {
+                peer_name: "macbook-pro".into(),
+                raw_hostname: "MacBook-Pro".into(),
+                ssh_user: "starbridge".into(),
+                ssh_public_key: key_b.into(),
+                default_shell: "zsh".into(),
+                arch: "x86_64".into(),
+                os_version: "macOS 13.6".into(),
+                client_version: "0.3.5".into(),
+                request_pre_auth_key: true,
+            })
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+
+        assert_eq!(boot_second.profiles["macbook-pro"].ssh_public_key, key_a);
+        assert_eq!(boot_second.profiles["macbook-pro"].arch, "aarch64");
+        let _ = tokio::fs::remove_dir_all(temp).await;
+    }
+
+    #[tokio::test]
+    async fn update_proxy_rejects_path_traversal_version_and_empty_sha256() {
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_base = format!("http://{}", upstream_listener.local_addr().unwrap());
+        let bad_manifest = UpdateManifest {
+            version: "../escaped".into(),
+            published_at: "2026-12-26T00:00:00Z".into(),
+            notes: String::new(),
+            platforms: HashMap::from([(
+                "windows-x86_64".into(),
+                starbridge_protocol::UpdateAsset {
+                    filename: "StarBridge-client.zip".into(),
+                    sha256: String::new(),
+                    size: 4,
+                    url: format!("{upstream_base}/gh/StarBridge-client.zip"),
+                },
+            )]),
+        };
+        let upstream_router = Router::new()
+            .route(
+                "/latest.json",
+                get({
+                    let m = bad_manifest.clone();
+                    move || {
+                        let m = m.clone();
+                        async move { Json(m) }
+                    }
+                }),
+            )
+            .route("/gh/StarBridge-client.zip", get(|| async { b"evil".to_vec() }));
+        tokio::spawn(async move {
+            axum::serve(upstream_listener, upstream_router).await.unwrap();
+        });
+
+        let temp = std::env::temp_dir().join(format!("starbridge-srv-badupd-{}", uuid::Uuid::new_v4()));
+        let state = AppState::load(ServerConfig {
+            data_dir: temp.clone(),
+            headscale_api_url: "http://127.0.0.1:1".into(),
+            headscale_control_url: "https://hs.example.com".into(),
+            headscale_api_key: String::new(),
+            allow_registration: false,
+        })
+        .await
+        .unwrap()
+        .with_update_manifest_url(format!("{upstream_base}/latest.json"));
+        let srv_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_base = format!("http://{}", srv_listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            axum::serve(srv_listener, app(state)).await.unwrap();
+        });
+
+        let resp = reqwest::Client::new()
+            .get(format!("{srv_base}/api/v1/updates/latest.json"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
         let _ = tokio::fs::remove_dir_all(temp).await;
     }
 }

@@ -458,7 +458,8 @@ pub async fn write_cached_profiles(
 pub async fn read_cached_profiles(root: &Path) -> anyhow::Result<HashMap<String, DeviceProfile>> {
     let path = root.join(DEVICE_PROFILES_JSON_FILE);
     match tokio::fs::read(&path).await {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes).unwrap_or_default()),
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|err| anyhow::anyhow!("解析本地设备配置缓存 device-profiles.json 失败: {err}")),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
         Err(err) => Err(err.into()),
     }

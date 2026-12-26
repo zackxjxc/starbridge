@@ -6,7 +6,12 @@ use chacha20poly1305::{
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::{
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+static PENDING_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const MAGIC_HEADER: &[u8; 6] = b"SBENC1";
 const KEY_LEN: usize = 32;
@@ -41,22 +46,31 @@ pub async fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("data");
-    let pending = path.with_file_name(format!(".{file_name}.pending"));
+    let seq = PENDING_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pending = path.with_file_name(format!(".{file_name}.{}.{seq}.pending", std::process::id()));
     let mut options = tokio::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     options.mode(0o600);
     let mut file = options.open(&pending).await?;
     use tokio::io::AsyncWriteExt;
-    file.write_all(bytes).await?;
-    file.sync_all().await?;
-    drop(file);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = tokio::fs::set_permissions(&pending, std::fs::Permissions::from_mode(0o600)).await;
+    if let Err(err) = async {
+        file.write_all(bytes).await?;
+        file.sync_all().await?;
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = tokio::fs::set_permissions(&pending, std::fs::Permissions::from_mode(0o600)).await;
+        }
+        tokio::fs::rename(&pending, path).await?;
+        Ok::<(), anyhow::Error>(())
     }
-    tokio::fs::rename(&pending, path).await?;
+    .await
+    {
+        let _ = tokio::fs::remove_file(&pending).await;
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -259,6 +273,26 @@ mod tests {
         raw[last] ^= 0xff;
         tokio::fs::write(root.join("session.enc"), raw).await.unwrap();
         assert!(read_secret(&root, "session").await.is_err());
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_write_private_on_same_target_never_races_on_pending_file() {
+        let root = std::env::temp_dir().join(format!("starbridge-conc-write-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let target = root.join("device-profiles.json");
+        let mut handles = Vec::new();
+        for idx in 0..16u32 {
+            let p = target.clone();
+            handles.push(tokio::spawn(async move {
+                let payload = format!("{{\"seq\":{idx}}}").into_bytes();
+                write_private(&p, &payload).await
+            }));
+        }
+        for h in handles {
+            h.await.unwrap().expect("concurrent write_private should never race on .pending");
+        }
+        assert!(target.is_file());
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
 }

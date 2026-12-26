@@ -1,9 +1,4 @@
-//! Bounded rolling diagnostic logs under `<DataDir>/logs/` (`starbridge.log` & `tailscaled.log`).
-use file_rotate::{
-    ContentLimit, FileRotate,
-    compression::Compression,
-    suffix::AppendCount,
-};
+//! Bounded rolling diagnostic logs under `<DataDir>/logs/` (`starbridge.log`, `starbridge-mcp.log` & `tailscaled.log`).
 use std::{
     fs::{File, OpenOptions},
     io::{self, Write},
@@ -15,6 +10,7 @@ use tracing_subscriber::fmt::MakeWriter;
 
 pub const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
 pub const STARBRIDGE_LOG_FILE: &str = "starbridge.log";
+pub const STARBRIDGE_MCP_LOG_FILE: &str = "starbridge-mcp.log";
 pub const STARBRIDGE_PREV_LOG_FILE: &str = "starbridge.prev.log";
 pub const TAILSCALED_LOG_FILE: &str = "tailscaled.log";
 pub const TAILSCALED_PREV_LOG_FILE: &str = "tailscaled.prev.log";
@@ -95,26 +91,62 @@ pub fn open_logs_folder(root: &Path) -> anyhow::Result<()> {
     }
 }
 
-fn open_rotating_log(path: PathBuf, max_bytes: usize) -> FileRotate<AppendCount> {
-    FileRotate::new(
-        path,
-        AppendCount::new(1),
-        ContentLimit::BytesSurpassed(max_bytes),
-        Compression::None,
-        None,
-    )
+/// 多进程安全的有界追加日志写入器：基于实时文件大小触发轮转，容忍并发 rename 竞争且绝不触发 assert Panic。
+pub struct MultiProcessRotatingLog {
+    path: PathBuf,
+    rotated_path: PathBuf,
+    max_bytes: u64,
+}
+
+impl MultiProcessRotatingLog {
+    fn new(path: PathBuf, max_bytes: usize) -> Self {
+        let rotated_path = PathBuf::from(format!("{}.1", path.display()));
+        Self {
+            path,
+            rotated_path,
+            max_bytes: max_bytes as u64,
+        }
+    }
+}
+
+impl Write for MultiProcessRotatingLog {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let current_len = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        if current_len > 0 && current_len.saturating_add(buf.len() as u64) > self.max_bytes {
+            let _ = std::fs::remove_file(&self.rotated_path);
+            let _ = std::fs::rename(&self.path, &self.rotated_path);
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        file.write_all(buf)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn open_rotating_log(path: PathBuf, max_bytes: usize) -> MultiProcessRotatingLog {
+    MultiProcessRotatingLog::new(path, max_bytes)
 }
 
 #[derive(Clone)]
 pub struct BoundedLogMakeWriter {
-    writer: Arc<Mutex<FileRotate<AppendCount>>>,
+    writer: Arc<Mutex<MultiProcessRotatingLog>>,
     mirror_stderr: bool,
 }
 
 impl BoundedLogMakeWriter {
     pub fn new(root: &Path, mirror_stderr: bool) -> io::Result<Self> {
+        Self::new_named(root, STARBRIDGE_LOG_FILE, mirror_stderr)
+    }
+
+    pub fn new_named(root: &Path, file_name: &str, mirror_stderr: bool) -> io::Result<Self> {
         let dir = ensure_logs_dir(root)?;
-        let writer = open_rotating_log(dir.join(STARBRIDGE_LOG_FILE), MAX_LOG_BYTES as usize);
+        let writer = open_rotating_log(dir.join(file_name), MAX_LOG_BYTES as usize);
         Ok(Self {
             writer: Arc::new(Mutex::new(writer)),
             mirror_stderr,
@@ -123,7 +155,7 @@ impl BoundedLogMakeWriter {
 }
 
 pub struct BoundedLogWriter {
-    writer: Arc<Mutex<FileRotate<AppendCount>>>,
+    writer: Arc<Mutex<MultiProcessRotatingLog>>,
     mirror_stderr: bool,
 }
 
@@ -180,8 +212,8 @@ pub fn init_client_logging(root: &Path) {
 pub fn init_mcp_logging(root: &Path) {
     let filter =
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
-    // MCP 进程绝不能污染 stdout/stderr，日志仅写入 <DataDir>/logs/starbridge.log
-    if let Ok(writer) = BoundedLogMakeWriter::new(root, false) {
+    // MCP 进程绝不能污染 stdout/stderr，并与常驻主进程隔离写入 starbridge-mcp.log
+    if let Ok(writer) = BoundedLogMakeWriter::new_named(root, STARBRIDGE_MCP_LOG_FILE, false) {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_writer(writer)
@@ -208,6 +240,26 @@ mod tests {
         rot.flush().unwrap();
         assert!(rotated_path.exists());
         assert!(log_path.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn concurrent_writers_on_same_log_rotate_without_panic() {
+        let root = std::env::temp_dir().join(format!("starbridge-log-mp-{}", uuid::Uuid::new_v4()));
+        let dir = ensure_logs_dir(&root).unwrap();
+        let log_path = dir.join("shared.log");
+        let mut writer_a = open_rotating_log(log_path.clone(), 48);
+        let mut writer_b = open_rotating_log(log_path.clone(), 48);
+
+        for _ in 0..4 {
+            writer_a.write_all(b"process-a-log-entry-0123456789\n").unwrap();
+        }
+        writer_a.flush().unwrap();
+
+        for _ in 0..4 {
+            writer_b.write_all(b"process-b-log-entry-0123456789\n").unwrap();
+        }
+        writer_b.flush().unwrap();
         let _ = std::fs::remove_dir_all(root);
     }
 }

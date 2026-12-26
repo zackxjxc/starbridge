@@ -83,3 +83,19 @@ test('known server errors translate bidirectionally', () => {
   i18n.setPreference('zh-CN');
   assert.equal(i18n.message(translated), original);
 });
+
+test('all errorSource literals and v0.3.5 update/auth errors translate to English without CJK', () => {
+  const { i18n } = load({ saved: 'en' });
+  const samples = [
+    '请输入服务器 URL、用户名和密码',
+    '已取消管理员授权，未执行升级',
+    '登录已失效，请重新登录',
+    '登录令牌已过期，请重新登录',
+    '服务器 URL 不能包含空白字符',
+    '未找到指定的离线设备记录',
+  ];
+  for (const msg of samples) {
+    const out = i18n.message(msg);
+    assert.doesNotMatch(out, /[\u3400-\u9fff]/u, `Untranslated error message in English mode: ${msg} -> ${out}`);
+  }
+});
