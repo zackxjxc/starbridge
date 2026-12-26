@@ -403,6 +403,222 @@ fn resolve_download_url(manifest_url: &str, asset_url: &str) -> String {
     asset_url.to_string()
 }
 
+/// 解析 Windows 注册表 `ProxyServer` 字符串为可用的 HTTP 代理 URL。
+/// 支持 `127.0.0.1:7897`、`http://127.0.0.1:7897` 以及 `http=127.0.0.1:7897;https=127.0.0.1:7897` 等格式。
+pub fn parse_windows_proxy_server(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains('=') {
+        let mut https_val = None;
+        let mut http_val = None;
+        for part in trimmed.split(';') {
+            let Some((k, v)) = part.split_once('=') else {
+                continue;
+            };
+            let k = k.trim().to_ascii_lowercase();
+            let v = v.trim();
+            if v.is_empty() {
+                continue;
+            }
+            if k == "https" {
+                https_val = Some(v);
+            } else if k == "http" {
+                http_val = Some(v);
+            }
+        }
+        let chosen = https_val.or(http_val)?;
+        return normalize_http_proxy_url(chosen);
+    }
+    normalize_http_proxy_url(trimmed)
+}
+
+/// 解析 macOS `scutil --proxy` 输出为可用的 HTTP 代理 URL（优先 HTTPS 代理，其次 HTTP 代理）。
+pub fn parse_macos_scutil_proxy(output: &str) -> Option<String> {
+    let mut https_enable = false;
+    let mut https_host = String::new();
+    let mut https_port = String::new();
+    let mut http_enable = false;
+    let mut http_host = String::new();
+    let mut http_port = String::new();
+    for line in output.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        let val = v.trim();
+        match key {
+            "HTTPSEnable" => https_enable = val == "1",
+            "HTTPSProxy" => https_host = val.to_string(),
+            "HTTPSPort" => https_port = val.to_string(),
+            "HTTPEnable" => http_enable = val == "1",
+            "HTTPProxy" => http_host = val.to_string(),
+            "HTTPPort" => http_port = val.to_string(),
+            _ => {}
+        }
+    }
+    if https_enable && !https_host.is_empty() && !https_port.is_empty() {
+        return normalize_http_proxy_url(&format!("{https_host}:{https_port}"));
+    }
+    if http_enable && !http_host.is_empty() && !http_port.is_empty() {
+        return normalize_http_proxy_url(&format!("{http_host}:{http_port}"));
+    }
+    None
+}
+
+fn normalize_http_proxy_url(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.starts_with("http://") || s.starts_with("https://") {
+        return Some(s.to_string());
+    }
+    if s.contains("://") {
+        // reqwest 未启用 socks 特性，跳过非 HTTP(S) 协议代理以免构建客户端失败。
+        return None;
+    }
+    Some(format!("http://{s}"))
+}
+
+/// 探测当前系统/环境变量中配置的 HTTP(S) 代理地址（未开启代理时返回 `None`）。
+pub fn detect_system_proxy_url() -> Option<String> {
+    for key in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+        if let Ok(val) = std::env::var(key) {
+            if let Some(url) = normalize_http_proxy_url(&val) {
+                return Some(url);
+            }
+        }
+    }
+    detect_os_proxy_url()
+}
+
+#[cfg(windows)]
+fn detect_os_proxy_url() -> Option<String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    const HKEY_CURRENT_USER: isize = -0x7fff_ffff_isize; // 0x80000001
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            lp_value: *const u16,
+            dw_flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut core::ffi::c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+    let val_enable = wide("ProxyEnable");
+    let mut enabled: u32 = 0;
+    let mut enable_len: u32 = std::mem::size_of::<u32>() as u32;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            val_enable.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut enabled as *mut u32).cast(),
+            &mut enable_len,
+        )
+    };
+    if rc != 0 || enabled == 0 {
+        return None;
+    }
+
+    let val_server = wide("ProxyServer");
+    let mut buf_bytes: u32 = 0;
+    let rc_len = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            val_server.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut buf_bytes,
+        )
+    };
+    if rc_len != 0 || buf_bytes == 0 || buf_bytes > 4096 {
+        return None;
+    }
+    let mut buf = vec![0u16; (buf_bytes as usize + 1) / 2];
+    let rc_read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            val_server.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut buf_bytes,
+        )
+    };
+    if rc_read != 0 {
+        return None;
+    }
+    let nul_pos = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let server_str = String::from_utf16_lossy(&buf[..nul_pos]);
+    parse_windows_proxy_server(&server_str)
+}
+
+#[cfg(target_os = "macos")]
+fn detect_os_proxy_url() -> Option<String> {
+    let out = std::process::Command::new("scutil")
+        .arg("--proxy")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_macos_scutil_proxy(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn detect_os_proxy_url() -> Option<String> {
+    None
+}
+
+/// 构建自动更新专用的双路由 HTTP 客户端：`(直连客户端, 可选系统代理客户端)`。
+pub fn build_update_http_clients() -> (reqwest::Client, Option<reqwest::Client>) {
+    let ua = format!("starbridge-client/{}", env!("CARGO_PKG_VERSION"));
+    let direct = reqwest::Client::builder()
+        .no_proxy()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(60))
+        .user_agent(&ua)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    let proxy = detect_system_proxy_url().and_then(|proxy_url| {
+        let proxy_cfg = reqwest::Proxy::all(&proxy_url).ok()?;
+        let client = reqwest::Client::builder()
+            .proxy(proxy_cfg)
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .read_timeout(std::time::Duration::from_secs(60))
+            .user_agent(&ua)
+            .build()
+            .ok()?;
+        tracing::debug!(proxy = %proxy_url, "自动更新器已检测到系统代理，启用直连+代理双路由测速");
+        Some(client)
+    });
+
+    (direct, proxy)
+}
+
 /// 组装双源检查列表：优先自建服务端中转（国内直连稳定），其次 GitHub Releases 直连。
 pub fn build_manifest_sources(
     server_url: Option<&str>,
@@ -422,14 +638,169 @@ pub fn build_manifest_sources(
     sources
 }
 
-/// 双源检查并准备更新（供后台定时任务与单测共用）：
-/// - 依次尝试 `sources`（任一源连通且版本严格大于 `current_version` 即启动下载与校验）；
+#[derive(Clone)]
+struct DownloadTrack {
+    source_name: String,
+    via_proxy: bool,
+    download_url: String,
+    manifest: UpdateManifest,
+    asset: UpdateAsset,
+}
+
+impl DownloadTrack {
+    fn route_label(&self) -> String {
+        if self.via_proxy {
+            format!("{}(proxy)", self.source_name)
+        } else {
+            format!("{}(direct)", self.source_name)
+        }
+    }
+}
+
+/// 短时测速参数：最多等待 4 秒，或任一赛道率先读满 512 KB 立即定胜负。
+const RACE_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+const RACE_PROBE_TARGET_BYTES: u64 = 512 * 1024;
+
+/// 并发短时测速并按速度降序排列下载赛道（单赛道时直接返回，不产生额外开销）。
+async fn rank_tracks_by_speed(
+    direct_http: &reqwest::Client,
+    proxy_http: Option<&reqwest::Client>,
+    tracks: Vec<DownloadTrack>,
+) -> Vec<DownloadTrack> {
+    if tracks.len() <= 1 {
+        return tracks;
+    }
+    let mut join_set: tokio::task::JoinSet<(usize, u64, u128, bool)> = tokio::task::JoinSet::new();
+    for (idx, track) in tracks.iter().enumerate() {
+        let client = if track.via_proxy {
+            proxy_http.unwrap_or(direct_http).clone()
+        } else {
+            direct_http.clone()
+        };
+        let url = track.download_url.clone();
+        join_set.spawn(async move {
+            let started = std::time::Instant::now();
+            let mut got: u64 = 0;
+            let mut hit_target = false;
+            let _ = tokio::time::timeout(RACE_PROBE_TIMEOUT, async {
+                let Ok(mut resp) = client.get(&url).send().await else {
+                    return;
+                };
+                if !resp.status().is_success() {
+                    return;
+                }
+                while let Ok(Some(chunk)) = resp.chunk().await {
+                    got = got.saturating_add(chunk.len() as u64);
+                    if got >= RACE_PROBE_TARGET_BYTES {
+                        hit_target = true;
+                        break;
+                    }
+                }
+            })
+            .await;
+            (idx, got, started.elapsed().as_millis(), hit_target)
+        });
+    }
+
+    let mut scores: Vec<(usize, u64, u128)> = Vec::with_capacity(tracks.len());
+    while let Some(res) = join_set.join_next().await {
+        if let Ok((idx, got, elapsed_ms, hit_target)) = res {
+            scores.push((idx, got, elapsed_ms));
+            if hit_target {
+                // 已有赛道率先拉满目标字节，立即结束其他慢赛道的试探。
+                join_set.abort_all();
+                break;
+            }
+        }
+    }
+
+    // 为被提前取消的赛道补 0 分，保留它们作为后续兜底顺序。
+    for idx in 0..tracks.len() {
+        if !scores.iter().any(|(i, _, _)| *i == idx) {
+            scores.push((idx, 0, RACE_PROBE_TIMEOUT.as_millis()));
+        }
+    }
+
+    // 优先按吞吐量（bytes / elapsed_ms）与实收字节排序，全为 0 时保持原顺序。
+    scores.sort_by(|a, b| {
+        let bps_a = (a.1 as u128).saturating_mul(1000) / a.2.max(1);
+        let bps_b = (b.1 as u128).saturating_mul(1000) / b.2.max(1);
+        bps_b
+            .cmp(&bps_a)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let summary: Vec<String> = scores
+        .iter()
+        .map(|(idx, got, ms)| {
+            let kb = *got as f64 / 1024.0;
+            let kbps = if *ms > 0 {
+                (*got as f64 / 1024.0) / (*ms as f64 / 1000.0)
+            } else {
+                0.0
+            };
+            format!("{}={kb:.0}KB/{ms}ms({kbps:.0}KB/s)", tracks[*idx].route_label())
+        })
+        .collect();
+    if let Some((best_idx, _, _)) = scores.first() {
+        tracing::info!(
+            winner = %tracks[*best_idx].route_label(),
+            results = %summary.join(", "),
+            "更新包多赛道测速完成，选定最快通道开始下载"
+        );
+    }
+
+    let mut indexed: Vec<Option<DownloadTrack>> = tracks.into_iter().map(Some).collect();
+    let mut ranked = Vec::with_capacity(indexed.len());
+    for (idx, _, _) in scores {
+        if let Some(t) = indexed[idx].take() {
+            ranked.push(t);
+        }
+    }
+    ranked
+}
+
+/// 双源检查并准备更新（兼容单客户端调用与既有单测）。
+#[allow(clippy::too_many_arguments)]
+pub async fn check_and_prepare_update_with_options<F>(
+    http: &reqwest::Client,
+    current_version: &str,
+    platform_key: &str,
+    sources: &[(String, String)],
+    data_root: &Path,
+    install_dir: &Path,
+    can_write_install: bool,
+    on_progress: F,
+) -> anyhow::Result<Option<PreparedUpdate>>
+where
+    F: FnMut(DownloadProgress),
+{
+    check_and_prepare_update_with_routes(
+        http,
+        None,
+        current_version,
+        platform_key,
+        sources,
+        data_root,
+        install_dir,
+        can_write_install,
+        on_progress,
+    )
+    .await
+}
+
+/// 最多 4 赛道（自建/GitHub × 直连/系统代理）检查更新、短时测速选优并单通道流式下载准备更新：
+/// - 并发拉取各赛道清单（单赛道 6 秒超时），汇总可用下载赛道；
+/// - 若存在 ≥ 2 条候选赛道，进行最多 4 秒（或先满 512 KB）的并发短时测速，自动选最快赛道作为主下载通道；
+/// - 若主通道下载中断或校验失败，自动顺延到次优赛道重试；
 /// - `on_progress` 在下载开始及分块接收时回调（供 UI 展示实时进度条、百分比与悬浮下载速度）；
 /// - 若 `can_write_install` 为真，直接静默原地预替换并返回 `needs_elevation = false`；
 /// - 否则保留解压后的 staging 目录并返回 `needs_elevation = true`。
 #[allow(clippy::too_many_arguments)]
-pub async fn check_and_prepare_update_with_options<F>(
-    http: &reqwest::Client,
+pub async fn check_and_prepare_update_with_routes<F>(
+    direct_http: &reqwest::Client,
+    proxy_http: Option<&reqwest::Client>,
     current_version: &str,
     platform_key: &str,
     sources: &[(String, String)],
@@ -441,66 +812,158 @@ pub async fn check_and_prepare_update_with_options<F>(
 where
     F: FnMut(DownloadProgress),
 {
-    let mut candidates: Vec<(String, String, UpdateManifest, UpdateAsset)> = Vec::new();
-    let mut last_err: Option<anyhow::Error> = None;
+    let mut fetch_set: tokio::task::JoinSet<(
+        usize,
+        String,
+        String,
+        bool,
+        Result<Option<(UpdateManifest, UpdateAsset)>, anyhow::Error>,
+    )> = tokio::task::JoinSet::new();
 
-    for (source_name, manifest_url) in sources {
-        match http
-            .get(manifest_url)
-            .timeout(std::time::Duration::from_secs(15))
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => match resp.json::<UpdateManifest>().await {
-                Ok(manifest) => {
-                    if !is_newer_version(current_version, &manifest.version) {
+    for (order, (source_name, manifest_url)) in sources.iter().enumerate() {
+        let mut routes: Vec<(bool, reqwest::Client)> = vec![(false, direct_http.clone())];
+        if let Some(proxy) = proxy_http {
+            routes.push((true, proxy.clone()));
+        }
+        for (via_proxy, client) in routes {
+            let source_name = source_name.clone();
+            let manifest_url = manifest_url.clone();
+            let current_ver = current_version.to_string();
+            let plat_key = platform_key.to_string();
+            fetch_set.spawn(async move {
+                let res = match client
+                    .get(&manifest_url)
+                    .timeout(std::time::Duration::from_secs(6))
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        match resp.json::<UpdateManifest>().await {
+                            Ok(manifest) => {
+                                if !is_newer_version(&current_ver, &manifest.version) {
+                                    tracing::debug!(
+                                        source = %source_name,
+                                        via_proxy,
+                                        current = %current_ver,
+                                        remote = %manifest.version,
+                                        "当前已是最新版本，无需更新"
+                                    );
+                                    Ok(None)
+                                } else {
+                                    Ok(manifest
+                                        .platforms
+                                        .get(&plat_key)
+                                        .cloned()
+                                        .map(|asset| (manifest, asset)))
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    source = %source_name,
+                                    via_proxy,
+                                    url = %manifest_url,
+                                    error = %err,
+                                    "解析更新清单失败"
+                                );
+                                Err(err.into())
+                            }
+                        }
+                    }
+                    Ok(resp) => {
+                        let status = resp.status();
                         tracing::debug!(
                             source = %source_name,
-                            current = %current_version,
-                            remote = %manifest.version,
-                            "当前已是最新版本，无需更新"
+                            via_proxy,
+                            url = %manifest_url,
+                            %status,
+                            "拉取更新清单返回非成功状态"
                         );
-                        continue;
+                        Err(anyhow::anyhow!("更新源 {source_name} 返回状态 {status}"))
                     }
-                    if let Some(asset) = manifest.platforms.get(platform_key).cloned() {
-                        candidates.push((
-                            source_name.clone(),
-                            manifest_url.clone(),
-                            manifest,
-                            asset,
-                        ));
+                    Err(err) => {
+                        tracing::debug!(
+                            source = %source_name,
+                            via_proxy,
+                            url = %manifest_url,
+                            error = %err,
+                            "连接更新源失败"
+                        );
+                        Err(err.into())
                     }
+                };
+                (order, source_name, manifest_url, via_proxy, res)
+            });
+        }
+    }
+
+    let mut fetched: Vec<(usize, String, String, bool, UpdateManifest, UpdateAsset)> = Vec::new();
+    let mut last_err: Option<anyhow::Error> = None;
+    while let Some(joined) = fetch_set.join_next().await {
+        if let Ok((order, source_name, manifest_url, via_proxy, res)) = joined {
+            match res {
+                Ok(Some((manifest, asset))) => {
+                    fetched.push((order, source_name, manifest_url, via_proxy, manifest, asset));
                 }
+                Ok(None) => {}
                 Err(err) => {
-                    tracing::warn!(source = %source_name, url = %manifest_url, error = %err, "解析更新清单失败");
-                    last_err = Some(err.into());
+                    last_err = Some(err);
                 }
-            },
-            Ok(resp) => {
-                let status = resp.status();
-                tracing::debug!(source = %source_name, url = %manifest_url, %status, "拉取更新清单返回非成功状态");
-                last_err = Some(anyhow::anyhow!("更新源 {source_name} 返回状态 {status}"));
-            }
-            Err(err) => {
-                tracing::debug!(source = %source_name, url = %manifest_url, error = %err, "连接更新源失败，尝试下一个源");
-                last_err = Some(err.into());
             }
         }
     }
 
-    if candidates.is_empty() {
+    if fetched.is_empty() {
         if let Some(err) = last_err {
             return Err(err);
         }
         return Ok(None);
     }
 
+    fetched.sort_by_key(|(order, _, _, via_proxy, _, _)| (*order, *via_proxy));
+
+    // 将拿到的清单组装成下载赛道；同源若只从一条路由拿到清单且存在另一路由，也补齐另一路由参与测速。
+    let mut tracks: Vec<DownloadTrack> = Vec::new();
+    for (_, source_name, manifest_url, via_proxy, manifest, asset) in fetched {
+        let download_url = resolve_download_url(&manifest_url, &asset.url);
+        let push_if_missing = |tracks: &mut Vec<DownloadTrack>, vp: bool| {
+            if !tracks
+                .iter()
+                .any(|t| t.source_name == source_name && t.via_proxy == vp)
+            {
+                tracks.push(DownloadTrack {
+                    source_name: source_name.clone(),
+                    via_proxy: vp,
+                    download_url: download_url.clone(),
+                    manifest: manifest.clone(),
+                    asset: asset.clone(),
+                });
+            }
+        };
+        push_if_missing(&mut tracks, via_proxy);
+        if proxy_http.is_some() {
+            push_if_missing(&mut tracks, !via_proxy);
+        }
+    }
+
+    let ranked_tracks = rank_tracks_by_speed(direct_http, proxy_http, tracks).await;
+
     let updates_dir = data_root.join("updates");
     tokio::fs::create_dir_all(&updates_dir).await?;
 
     let mut download_err: Option<anyhow::Error> = None;
-    for (source_name, manifest_url, manifest, asset) in candidates {
-        let download_url = resolve_download_url(&manifest_url, &asset.url);
+    for track in ranked_tracks {
+        let DownloadTrack {
+            source_name,
+            via_proxy,
+            download_url,
+            manifest,
+            asset,
+        } = track;
+        let http = if via_proxy {
+            proxy_http.unwrap_or(direct_http)
+        } else {
+            direct_http
+        };
         let expected_total = (asset.size > 0).then_some(asset.size);
         on_progress(DownloadProgress {
             version: manifest.version.clone(),
@@ -512,6 +975,7 @@ where
         });
         tracing::info!(
             source = %source_name,
+            via_proxy,
             version = %manifest.version,
             url = %download_url,
             "发现新版本，开始后台静默下载更新包"
@@ -1167,5 +1631,147 @@ mod tests {
         wait_for_process_exit(0, std::time::Duration::from_secs(2));
         wait_for_process_exit(std::process::id(), std::time::Duration::from_secs(2));
         assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn parses_windows_and_macos_system_proxy_strings() {
+        assert_eq!(
+            parse_windows_proxy_server("127.0.0.1:7897").as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:7890;https=127.0.0.1:7897").as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("socks=127.0.0.1:1080").as_deref(),
+            None
+        );
+        let scutil_out = r#"<dictionary> {
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7897
+  HTTPSProxy : 127.0.0.1
+}"#;
+        assert_eq!(
+            parse_macos_scutil_proxy(scutil_out).as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+        assert_eq!(
+            parse_macos_scutil_proxy("HTTPSEnable : 0\nHTTPEnable : 0\n"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn speed_probe_prefers_faster_source_track() {
+        let temp = std::env::temp_dir().join(format!("starbridge-race-upd-{}", uuid::Uuid::new_v4()));
+        let install_dir = temp.join("install");
+        let data_root = temp.join("data");
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::create_dir_all(&data_root).unwrap();
+        fs::write(install_dir.join("starbridge-client.exe"), b"old-v0.3.4").unwrap();
+
+        let zip_bytes = build_test_zip(&[("starbridge-client.exe", b"new-v0.3.5-fast")]);
+        let zip_sha = sha256_bytes(&zip_bytes);
+
+        // 慢源：下载响应人为延迟 1.5s
+        let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_base = format!("http://{}", slow_listener.local_addr().unwrap());
+        let slow_manifest = UpdateManifest {
+            version: "0.3.5".into(),
+            published_at: String::new(),
+            notes: String::new(),
+            platforms: HashMap::from([(
+                "windows-x86_64".into(),
+                UpdateAsset {
+                    filename: "pkg.zip".into(),
+                    sha256: zip_sha.clone(),
+                    size: zip_bytes.len() as u64,
+                    url: format!("{slow_base}/pkg.zip"),
+                },
+            )]),
+        };
+        let slow_zip = zip_bytes.clone();
+        let slow_router = Router::new()
+            .route(
+                "/latest.json",
+                get(move || async move { axum::Json(slow_manifest.clone()) }),
+            )
+            .route(
+                "/pkg.zip",
+                get(move || {
+                    let data = slow_zip.clone();
+                    async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                        data
+                    }
+                }),
+            );
+        tokio::spawn(async move {
+            axum::serve(slow_listener, slow_router).await.unwrap();
+        });
+
+        // 快源：立刻返回
+        let fast_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fast_base = format!("http://{}", fast_listener.local_addr().unwrap());
+        let fast_manifest = UpdateManifest {
+            version: "0.3.5".into(),
+            published_at: String::new(),
+            notes: String::new(),
+            platforms: HashMap::from([(
+                "windows-x86_64".into(),
+                UpdateAsset {
+                    filename: "pkg.zip".into(),
+                    sha256: zip_sha,
+                    size: zip_bytes.len() as u64,
+                    url: format!("{fast_base}/pkg.zip"),
+                },
+            )]),
+        };
+        let fast_zip = zip_bytes;
+        let fast_router = Router::new()
+            .route(
+                "/latest.json",
+                get(move || async move { axum::Json(fast_manifest.clone()) }),
+            )
+            .route(
+                "/pkg.zip",
+                get(move || {
+                    let data = fast_zip.clone();
+                    async move { data }
+                }),
+            );
+        tokio::spawn(async move {
+            axum::serve(fast_listener, fast_router).await.unwrap();
+        });
+
+        // 慢源排在前面，测速后应选出排在后面的快源 github
+        let prepared = check_and_prepare_update_with_routes(
+            &reqwest::Client::builder().no_proxy().build().unwrap(),
+            None,
+            "0.3.4",
+            "windows-x86_64",
+            &[
+                ("server".into(), format!("{slow_base}/latest.json")),
+                ("github".into(), format!("{fast_base}/latest.json")),
+            ],
+            &data_root,
+            &install_dir,
+            true,
+            |_| {},
+        )
+        .await
+        .unwrap()
+        .expect("should prepare update");
+
+        assert_eq!(prepared.source, "github");
+        assert_eq!(
+            fs::read(install_dir.join("starbridge-client.exe")).unwrap(),
+            b"new-v0.3.5-fast"
+        );
+        let _ = fs::remove_dir_all(temp);
     }
 }

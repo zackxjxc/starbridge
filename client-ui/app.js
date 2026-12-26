@@ -31,6 +31,37 @@
 
   let toastTimer = null;
   let lastSnapshotKey = '';
+  let lastStructuralKey = '';
+
+  function snapshotStructuralKey(snap) {
+    if (!snap || !snap.update || snap.update.status !== 'downloading') {
+      return JSON.stringify(snap);
+    }
+    const normalized = Object.assign({}, snap, {
+      update: Object.assign({}, snap.update, {
+        progress: null,
+        downloaded_bytes: null,
+        total_bytes: null,
+        speed_bps: null,
+      }),
+    });
+    return JSON.stringify(normalized);
+  }
+
+  function patchDownloadButtonInPlace(upd) {
+    const btn = document.getElementById('update-downloading-btn');
+    if (!btn) return false;
+    const hasPct = typeof upd.progress === 'number' && Number.isFinite(upd.progress);
+    const pct = hasPct ? Math.max(0, Math.min(100, Math.round(upd.progress))) : 0;
+    const label = hasPct ? t('下载中 {0}%', pct) : t('升级包下载中');
+    const tip = formatDownloadTooltip(upd);
+    btn.style.setProperty('--dl-progress', `${pct}%`);
+    const labelEl = btn.querySelector('.btn-updating-label');
+    if (labelEl) labelEl.textContent = label;
+    const tipEl = document.getElementById('update-downloading-tooltip');
+    if (tipEl) tipEl.textContent = tip;
+    return true;
+  }
 
   function isEditingInput() {
     const el = document.activeElement;
@@ -374,7 +405,7 @@
       const pct = hasPct ? Math.max(0, Math.min(100, Math.round(upd.progress))) : 0;
       const label = hasPct ? t('下载中 {0}%', pct) : t('升级包下载中');
       const tip = formatDownloadTooltip(upd);
-      updateBtnHtml = `<button type="button" class="btn btn-sm btn-updating" disabled style="--dl-progress:${pct}%" title="${esc(tip)}"><span class="btn-updating-label">${esc(label)}</span></button>`;
+      updateBtnHtml = `<span class="btn-updating-wrap"><button type="button" id="update-downloading-btn" class="btn btn-sm btn-updating" disabled style="--dl-progress:${pct}%"><span class="btn-updating-label">${esc(label)}</span></button><span id="update-downloading-tooltip" class="dl-tooltip" role="tooltip">${esc(tip)}</span></span>`;
     } else if (upd && (upd.status === 'ready_to_restart' || upd.status === 'needs_elevation')) {
       const updateBtnTitle = upd.needs_elevation
         ? t('点击授权管理员权限并升级到新版本')
@@ -446,6 +477,7 @@
   function applySnapshot(snap) {
     ui.state = snap;
     lastSnapshotKey = JSON.stringify(snap);
+    lastStructuralKey = snapshotStructuralKey(snap);
     if (snap.version && !ui.version) ui.version = snap.version;
     if (!snap.logged_in) {
       if (!ui.authTouchedUrl && snap.server_url) ui.authDraft.server_url = snap.server_url;
@@ -817,6 +849,16 @@
       const snap = await callBackend('client_state');
       const nextKey = JSON.stringify(snap);
       if (nextKey === lastSnapshotKey) return;
+      const nextStructKey = snapshotStructuralKey(snap);
+      if (
+        nextStructKey === lastStructuralKey
+        && snap.update
+        && snap.update.status === 'downloading'
+        && patchDownloadButtonInPlace(snap.update)
+      ) {
+        applySnapshot(snap);
+        return;
+      }
       applySnapshot(snap);
       render();
     } catch {

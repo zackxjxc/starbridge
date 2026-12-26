@@ -1051,12 +1051,6 @@ impl ClientApp {
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(20);
         let check_interval = Duration::from_secs(4 * 3600);
-        let update_http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_secs(60))
-            .user_agent(format!("starbridge-client/{}", env!("CARGO_PKG_VERSION")))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
 
         tokio::time::sleep(Duration::from_secs(initial_delay_secs)).await;
         loop {
@@ -1090,9 +1084,11 @@ impl ClientApp {
                         server_url.as_deref(),
                         &updater::github_manifest_url(),
                     );
+                    let (direct_http, proxy_http) = updater::build_update_http_clients();
                     let inner_for_cb = self.inner.clone();
-                    match updater::check_and_prepare_update_with_options(
-                        &update_http,
+                    match updater::check_and_prepare_update_with_routes(
+                        &direct_http,
+                        proxy_http.as_ref(),
                         current_ver,
                         platform_key,
                         &sources,
