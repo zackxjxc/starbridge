@@ -1009,8 +1009,8 @@ impl ClientApp {
             .unwrap_or(20);
         let check_interval = Duration::from_secs(4 * 3600);
         let update_http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(120))
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(60))
             .user_agent(format!("starbridge-client/{}", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -1066,7 +1066,7 @@ impl ClientApp {
                         }
                         Ok(None) => {}
                         Err(err) => {
-                            tracing::debug!(error = %err, "后台自动更新检查未获取到新版本");
+                            tracing::warn!(error = %err, "后台自动更新检查或下载失败");
                         }
                     }
                 }

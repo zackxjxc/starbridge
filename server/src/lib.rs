@@ -160,8 +160,8 @@ impl AppState {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| DEFAULT_GITHUB_UPDATE_MANIFEST_URL.to_string());
         let update_http = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(120))
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .read_timeout(std::time::Duration::from_secs(60))
             .user_agent(format!("starbridge-server/{}", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());

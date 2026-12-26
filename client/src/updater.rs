@@ -413,7 +413,12 @@ pub async fn check_and_prepare_update_with_options(
     let mut last_err: Option<anyhow::Error> = None;
 
     for (source_name, manifest_url) in sources {
-        match http.get(manifest_url).send().await {
+        match http
+            .get(manifest_url)
+            .timeout(std::time::Duration::from_secs(15))
+            .send()
+            .await
+        {
             Ok(resp) if resp.status().is_success() => match resp.json::<UpdateManifest>().await {
                 Ok(manifest) => {
                     if !is_newer_version(current_version, &manifest.version) {
@@ -473,21 +478,27 @@ pub async fn check_and_prepare_update_with_options(
         let resp = match http.get(&download_url).send().await {
             Ok(r) if r.status().is_success() => r,
             Ok(r) => {
-                download_err = Some(anyhow::anyhow!(
+                let err = anyhow::anyhow!(
                     "从 {source_name} 下载更新包失败: HTTP {}",
                     r.status()
-                ));
+                );
+                tracing::warn!(source = %source_name, url = %download_url, error = %err, "下载更新包失败，将尝试备用源");
+                download_err = Some(err);
                 continue;
             }
             Err(err) => {
-                download_err = Some(anyhow::anyhow!("从 {source_name} 下载更新包失败: {err}"));
+                let err = anyhow::anyhow!("从 {source_name} 下载更新包失败: {err}");
+                tracing::warn!(source = %source_name, url = %download_url, error = %err, "下载更新包失败，将尝试备用源");
+                download_err = Some(err);
                 continue;
             }
         };
         let bytes = match resp.bytes().await {
             Ok(b) => b,
             Err(err) => {
-                download_err = Some(anyhow::anyhow!("读取更新包字节流失败: {err}"));
+                let err = anyhow::anyhow!("读取更新包字节流失败: {err}");
+                tracing::warn!(source = %source_name, url = %download_url, error = %err, "读取更新包中断，将尝试备用源");
+                download_err = Some(err);
                 continue;
             }
         };
