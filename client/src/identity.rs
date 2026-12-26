@@ -76,24 +76,71 @@ pub fn derive_initial_peer_name(raw_hostname: &str) -> String {
     sanitize_peer_name(raw_hostname).unwrap_or_else(|| fallback_peer_name(os_prefix()))
 }
 
+/// 从候选主机名列表中挑选第一个非空且非占位（如 `bogon` / `localhost`）的名称；
+/// 若全部为占位名，则返回第一个非空值或兜底的 `"StarBridge-Host"`。
+pub fn pick_preferred_hostname<S: AsRef<str>>(candidates: &[S]) -> String {
+    let mut first_non_empty: Option<String> = None;
+    for raw in candidates {
+        let trimmed = raw.as_ref().trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if first_non_empty.is_none() {
+            first_non_empty = Some(trimmed.to_string());
+        }
+        let is_placeholder = sanitize_dns_label(trimmed)
+            .as_deref()
+            .is_some_and(is_placeholder_peer_name);
+        if !is_placeholder {
+            return trimmed.to_string();
+        }
+    }
+    first_non_empty.unwrap_or_else(|| "StarBridge-Host".to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_scutil(key: &str) -> Option<String> {
+    let output = std::process::Command::new("scutil")
+        .args(["--get", key])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if text.is_empty() { None } else { Some(text) }
+}
+
 pub fn raw_hostname() -> String {
+    let mut candidates: Vec<String> = Vec::new();
     for key in ["STARBRIDGE_HOSTNAME", "COMPUTERNAME", "HOSTNAME"] {
         if let Ok(val) = std::env::var(key) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
-                return trimmed.to_string();
+                candidates.push(trimmed.to_string());
             }
+        }
+    }
+    // macOS 未设置系统 HostName 时，`hostname` 易随 DHCP/DNS 漂移成 bogon/localhost，
+    // 优先读取稳定的 LocalHostName / ComputerName。
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(local) = read_macos_scutil("LocalHostName") {
+            candidates.push(local);
+        }
+        if let Some(computer) = read_macos_scutil("ComputerName") {
+            candidates.push(computer);
         }
     }
     if let Ok(output) = std::process::Command::new("hostname").output() {
         if output.status.success() {
             let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
             if !text.is_empty() {
-                return text;
+                candidates.push(text);
             }
         }
     }
-    "StarBridge-Host".to_string()
+    pick_preferred_hostname(&candidates)
 }
 
 pub fn current_ssh_user() -> String {
@@ -202,23 +249,56 @@ pub fn current_os_version() -> String {
 
 pub async fn load_or_init_identity(root: &Path) -> anyhow::Result<LocalIdentity> {
     let path = root.join("identity.json");
+    let rebuild_reason: &'static str;
     match tokio::fs::read(&path).await {
-        Ok(bytes) => {
-            if let Ok(existing) = serde_json::from_slice::<LocalIdentity>(&bytes) {
+        Ok(bytes) => match serde_json::from_slice::<LocalIdentity>(&bytes) {
+            Ok(existing) => {
                 if let Some(valid) = sanitize_peer_name(&existing.peer_name) {
                     if valid == existing.peer_name {
                         return Ok(existing);
                     }
                 }
+                tracing::warn!(
+                    path = %path.display(),
+                    old_peer_name = %existing.peer_name,
+                    "检测到本地 identity.json 中的 peer_name 无效或属于占位名，将重新生成并覆盖"
+                );
+                rebuild_reason = "invalid_peer_name";
             }
+            Err(err) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    byte_len = bytes.len(),
+                    "解析本地 identity.json 失败，将重新生成并覆盖"
+                );
+                rebuild_reason = "corrupted_json";
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            rebuild_reason = "not_found";
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
+        Err(err) => {
+            tracing::error!(
+                path = %path.display(),
+                error = %err,
+                "读取本地 identity.json 失败"
+            );
+            return Err(err.into());
+        }
     }
+    let host = raw_hostname();
     let identity = LocalIdentity {
-        peer_name: derive_initial_peer_name(&raw_hostname()),
+        peer_name: derive_initial_peer_name(&host),
     };
     save_identity(root, &identity).await?;
+    tracing::info!(
+        path = %path.display(),
+        reason = rebuild_reason,
+        raw_hostname = %host,
+        new_peer_name = %identity.peer_name,
+        "已初始化并持久化本地节点身份 identity.json"
+    );
     Ok(identity)
 }
 
@@ -251,6 +331,20 @@ mod tests {
         let generated = derive_initial_peer_name("侠客喵的电脑");
         assert!(generated.starts_with(&format!("{}-", os_prefix())));
         assert_eq!(sanitize_peer_name(&generated).as_deref(), Some(generated.as_str()));
+    }
+
+    #[test]
+    fn pick_preferred_hostname_skips_placeholders_like_bogon_and_localhost() {
+        assert_eq!(
+            pick_preferred_hostname(&["bogon", "localhost.localdomain", "ZACKs-MacBook-Pro"]),
+            "ZACKs-MacBook-Pro"
+        );
+        assert_eq!(
+            pick_preferred_hostname(&["", "  ", "StarBridge-Host", "My-Mac"]),
+            "My-Mac"
+        );
+        assert_eq!(pick_preferred_hostname(&["bogon", "localhost"]), "bogon");
+        assert_eq!(pick_preferred_hostname::<&str>(&[]), "StarBridge-Host");
     }
 
     #[tokio::test]

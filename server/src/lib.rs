@@ -586,8 +586,19 @@ async fn tailscale_bootstrap(
                 existing.updated_at = now_unix();
             }
         } else {
+            let mut existing_peers: Vec<&str> =
+                account.device_profiles.keys().map(String::as_str).collect();
+            existing_peers.sort_unstable();
             let display_name =
                 unique_initial_display_name(&account.device_profiles, &req.raw_hostname, peer_name);
+            tracing::info!(
+                username = %username,
+                peer_name = %peer_name,
+                raw_hostname = %req.raw_hostname.trim(),
+                initial_display_name = %display_name,
+                existing_peers = ?existing_peers,
+                "设备 bootstrap 命中新建档案分支，已初始化设备档案"
+            );
             account.device_profiles.insert(
                 peer_name.to_string(),
                 DeviceProfile {

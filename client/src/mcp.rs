@@ -165,26 +165,57 @@ struct CapturedStream {
     total_bytes: usize,
 }
 
+/// 优先严格按 UTF-8 解码字节流；若包含非法 UTF-8 字节（例如 CP936/GBK 默认代码页下原生 Windows .exe 的输出），
+/// 则自动回退按 GB18030（GBK/CP936 超集）解码，确保不破坏原生 UTF-8 输出的同时消除中文乱码。
+pub fn decode_bytes_utf8_or_gbk(bytes: &[u8]) -> String {
+    if let Ok(valid) = std::str::from_utf8(bytes) {
+        return valid.to_string();
+    }
+    let (gbk_decoded, had_errors) = encoding_rs::GB18030.decode_without_bom_handling(bytes);
+    if !had_errors {
+        return gbk_decoded.into_owned();
+    }
+    let utf8_lossy = String::from_utf8_lossy(bytes);
+    let gbk_replacements = gbk_decoded.chars().filter(|&c| c == '\u{FFFD}').count();
+    let utf8_replacements = utf8_lossy.chars().filter(|&c| c == '\u{FFFD}').count();
+    if gbk_replacements < utf8_replacements {
+        gbk_decoded.into_owned()
+    } else {
+        utf8_lossy.into_owned()
+    }
+}
+
 fn decode_utf8_prefix(slice: &[u8]) -> String {
     match std::str::from_utf8(slice) {
         Ok(valid) => valid.to_string(),
         Err(err) => {
             let valid_up_to = err.valid_up_to();
             if err.error_len().is_none() {
-                String::from_utf8_lossy(&slice[..valid_up_to]).into_owned()
-            } else {
-                let mut end = slice.len();
-                while end > slice.len().saturating_sub(4) && (slice[end - 1] & 0b1100_0000) == 0b1000_0000 {
-                    end -= 1;
-                }
-                if end > 0
-                    && slice[end - 1] >= 0x80
-                    && std::str::from_utf8(&slice[end - 1..]).is_err()
-                {
-                    end -= 1;
-                }
-                String::from_utf8_lossy(&slice[..end]).into_owned()
+                // 仅末尾被截断了半个 UTF-8 多字节字符
+                return String::from_utf8_lossy(&slice[..valid_up_to]).into_owned();
             }
+            // 中间存在非法 UTF-8 字节，先尝试 GB18030/GBK 回退解码（末尾最多裁 1 字节防半个 GBK 字符）
+            let gbk_try = decode_bytes_utf8_or_gbk(slice);
+            if !gbk_try.contains('\u{FFFD}') {
+                return gbk_try;
+            }
+            if slice.len() > 1 {
+                let gbk_trimmed = decode_bytes_utf8_or_gbk(&slice[..slice.len() - 1]);
+                if !gbk_trimmed.contains('\u{FFFD}') {
+                    return gbk_trimmed;
+                }
+            }
+            let mut end = slice.len();
+            while end > slice.len().saturating_sub(4) && (slice[end - 1] & 0b1100_0000) == 0b1000_0000 {
+                end -= 1;
+            }
+            if end > 0
+                && slice[end - 1] >= 0x80
+                && std::str::from_utf8(&slice[end - 1..]).is_err()
+            {
+                end -= 1;
+            }
+            decode_bytes_utf8_or_gbk(&slice[..end])
         }
     }
 }
@@ -194,14 +225,27 @@ fn decode_utf8_suffix(slice: &[u8]) -> String {
     while start < slice.len() && (slice[start] & 0b1100_0000) == 0b1000_0000 {
         start += 1;
     }
-    String::from_utf8_lossy(&slice[start..]).into_owned()
+    if let Ok(valid) = std::str::from_utf8(&slice[start..]) {
+        return valid.to_string();
+    }
+    // 非 UTF-8 尾部截断时，尝试从偏移 0 或 1 字节按 GB18030/GBK 解码，选替换字符更少的结果
+    let full = decode_bytes_utf8_or_gbk(slice);
+    if slice.len() > 1 && full.contains('\u{FFFD}') {
+        let shifted = decode_bytes_utf8_or_gbk(&slice[1..]);
+        let full_bad = full.chars().filter(|&c| c == '\u{FFFD}').count();
+        let shifted_bad = shifted.chars().filter(|&c| c == '\u{FFFD}').count();
+        if shifted_bad < full_bad {
+            return shifted;
+        }
+    }
+    full
 }
 
 /// Truncate raw output bytes to at most `max_bytes` on a valid UTF-8 character boundary.
 /// Returns `(decoded_string, was_truncated)`.
 pub fn truncate_utf8_bytes(bytes: &[u8], max_bytes: usize) -> (String, bool) {
     if bytes.len() <= max_bytes {
-        return (String::from_utf8_lossy(bytes).into_owned(), false);
+        return (decode_bytes_utf8_or_gbk(bytes), false);
     }
     (decode_utf8_prefix(&bytes[..max_bytes]), true)
 }
@@ -217,7 +261,7 @@ fn format_captured_stream(
         let mut combined = Vec::with_capacity(captured.head.len() + captured.tail.len());
         combined.extend_from_slice(&captured.head);
         combined.extend_from_slice(&captured.tail);
-        return (String::from_utf8_lossy(&combined).into_owned(), false);
+        return (decode_bytes_utf8_or_gbk(&combined), false);
     }
     let head_text = decode_utf8_prefix(&captured.head);
     let tail_text = decode_utf8_suffix(&captured.tail);
@@ -238,7 +282,7 @@ pub fn truncate_head_and_tail_bytes(
 ) -> (String, bool) {
     let total_limit = head_limit.saturating_add(tail_limit);
     if bytes.len() <= total_limit {
-        return (String::from_utf8_lossy(bytes).into_owned(), false);
+        return (decode_bytes_utf8_or_gbk(bytes), false);
     }
     let captured = CapturedStream {
         head: bytes[..head_limit.min(bytes.len())].to_vec(),
@@ -1030,6 +1074,139 @@ pub async fn execute_ssh_command(
     })
 }
 
+/// 判断路径是否为根目录或无需创建的占位目录（如 `/`、`C:`、`C:/`、`.`）。
+fn is_root_or_trivial_dir(path: &str, is_windows: bool) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == "/" || trimmed == "~" {
+        return true;
+    }
+    if is_windows {
+        let b = trimmed.as_bytes();
+        if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            return true;
+        }
+        if b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'/' || b[2] == b'\\') {
+            return true;
+        }
+    }
+    false
+}
+
+/// 从远端上传目标路径提取需要预先确保存在的远端目录：
+/// - 若 `remote_path` 以 `/` 或 `\` 结尾，表示显式指定远端目录，返回该目录本身；
+/// - 否则返回其父目录（兼容 Windows 盘符、正/反斜杠及中文/Emoji 路径）。
+pub fn extract_remote_parent_dir(remote_path: &str, target_os: &str) -> Option<String> {
+    let is_windows = target_os.eq_ignore_ascii_case("windows");
+    let trimmed = remote_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = if is_windows {
+        trimmed.replace('\\', "/")
+    } else {
+        trimmed.to_string()
+    };
+
+    let candidate = if normalized.ends_with('/') {
+        normalized.trim_end_matches('/').to_string()
+    } else if let Some(idx) = normalized.rfind('/') {
+        normalized[..idx].trim_end_matches('/').to_string()
+    } else {
+        return None;
+    };
+
+    if is_root_or_trivial_dir(&candidate, is_windows) {
+        None
+    } else {
+        Some(candidate)
+    }
+}
+
+/// 生成跨平台的远端幂等建目录命令（支持空格、中文、Emoji 与 Windows 盘符路径）。
+pub fn build_mkdir_command(dir: &str, target_os: &str) -> anyhow::Result<String> {
+    let trimmed = dir.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("远端待创建目录不能为空");
+    }
+    if trimmed.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+        anyhow::bail!("远端目录路径包含非法控制字符");
+    }
+    if target_os.eq_ignore_ascii_case("windows") {
+        let escaped = trimmed.replace('\'', "''");
+        Ok(format!(
+            "New-Item -ItemType Directory -Force -Path '{escaped}' | Out-Null"
+        ))
+    } else {
+        let escaped = trimmed.replace('\'', "'\\''");
+        Ok(format!("mkdir -p -- '{escaped}'"))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ensure_remote_directory(
+    client_key: Option<&Path>,
+    proxy_opt: &str,
+    port: u16,
+    ssh_user: &str,
+    peer_id: &str,
+    target_os: &str,
+    remote_dir: &str,
+    timeout_secs: u64,
+) -> anyhow::Result<()> {
+    let ssh_bin = locate_system_ssh();
+    if crate::account::ensure_system_ssh_available(&ssh_bin).is_err() {
+        return Ok(());
+    }
+    let mkdir_cmd = build_mkdir_command(remote_dir, target_os)?;
+    let mut cmd = Command::new(&ssh_bin);
+    crate::tailscale::clear_proxy_env(&mut cmd);
+    if let Some(key) = client_key {
+        cmd.arg("-i")
+            .arg(key)
+            .arg("-o")
+            .arg("IdentitiesOnly=yes");
+    }
+    cmd.arg("-o")
+        .arg("BatchMode=yes")
+        .arg("-o")
+        .arg("StrictHostKeyChecking=accept-new")
+        .arg("-o")
+        .arg("ConnectTimeout=10")
+        .arg("-o")
+        .arg("ServerAliveInterval=15")
+        .arg("-o")
+        .arg(proxy_opt)
+        .arg("-p")
+        .arg(port.to_string())
+        .arg(format!("{ssh_user}@{peer_id}"))
+        .arg("--")
+        .arg(&mkdir_cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let child = cmd.spawn().map_err(|err| {
+        anyhow::anyhow!("上传前自动创建远端父目录「{remote_dir}」时启动 ssh 失败: {err}")
+    })?;
+    let output = tokio::time::timeout(Duration::from_secs(timeout_secs.min(30)), child.wait_with_output())
+        .await
+        .map_err(|_| anyhow::anyhow!("上传前自动创建远端父目录「{remote_dir}」超时"))?
+        .map_err(|err| anyhow::anyhow!("等待远端建目录命令完成失败: {err}"))?;
+
+    if !output.status.success() {
+        let err_text = decode_bytes_utf8_or_gbk(&output.stderr);
+        anyhow::bail!(
+            "上传前自动创建远端父目录「{remote_dir}」失败 (exit={:?}): {}",
+            output.status.code(),
+            err_text.trim()
+        );
+    }
+    Ok(())
+}
+
 /// 构建系统 `scp` 命令参数（复用现有 2222 SFTP 通道与 `starbridge-mcp proxy`，自动继承 `direct_only` 合规熔断）。
 #[allow(clippy::too_many_arguments)]
 pub fn build_scp_args(
@@ -1147,6 +1324,23 @@ async fn execute_file_transfer(
     } else {
         target.ssh_user.as_str()
     };
+
+    if upload {
+        if let Some(remote_parent) = extract_remote_parent_dir(remote_trimmed, &target.os) {
+            ensure_remote_directory(
+                key_opt,
+                &proxy_opt,
+                port,
+                ssh_user,
+                &target.peer_id,
+                &target.os,
+                &remote_parent,
+                timeout_secs,
+            )
+            .await?;
+        }
+    }
+
     let scp_args = build_scp_args(
         key_opt,
         &proxy_opt,
@@ -1286,7 +1480,7 @@ pub fn tools_list_result() -> Value {
             },
             {
                 "name": "remote_upload_file",
-                "description": "通过 StarBridge 内置 SFTP 加密通道将本机文件或目录直接上传到另一台远端电脑（二进制直传、0 token 消耗，自动遵守双向仅限直连策略）。",
+                "description": "通过 StarBridge 内置 SFTP 加密通道将本机文件或目录直接上传到另一台远端电脑（二进制直传、0 token 消耗，自动遵守双向仅限直连策略，上传前自动创建缺失的远端父目录）。注意：recursive=true 时遵循 scp -r 落盘语义——若远端目标目录已存在，本地文件夹会作为子目录落在其下（如上传 my_app 到已存在的 C:/test/bin 会落在 C:/test/bin/my_app/）；若远端目标路径尚不存在，则直接以该路径命名创建。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1300,11 +1494,11 @@ pub fn tools_list_result() -> Value {
                         },
                         "remote_path": {
                             "type": "string",
-                            "description": "远端目标文件或目录路径（如 /tmp/report.md 或 C:/Users/name/Desktop/report.md）"
+                            "description": "远端目标文件或目录路径（如 /tmp/report.md 或 C:/Users/name/Desktop/report.md；缺失的父目录会自动创建，以 / 结尾表示显式目标目录）"
                         },
                         "recursive": {
                             "type": "boolean",
-                            "description": "可选：上传整个目录时设为 true，默认 false",
+                            "description": "可选：上传整个目录时设为 true，默认 false。遵循 scp -r 语义：目标目录已存在时会将本机目录作为子目录放入其中，不存在时则以目标路径直接创建",
                             "default": false
                         },
                         "port": {
@@ -1946,5 +2140,55 @@ mod tests {
         assert_eq!(call_resp["result"]["isError"], true);
 
         tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[test]
+    fn gbk_and_utf8_output_decoding_handles_cp936_without_breaking_utf8() {
+        // 1. 纯 UTF-8 中文 + Emoji 原样保留
+        let utf8_text = "编译成功 🚀：共 3 个文件";
+        assert_eq!(decode_bytes_utf8_or_gbk(utf8_text.as_bytes()), utf8_text);
+
+        // 2. CP936/GBK 原生 .exe 中文报错（如系统错误消息）正确解码
+        let gbk_text = "错误：找不到指定的文件 C:\\测试\\demo.exe";
+        let (gbk_bytes, _, had_err) = encoding_rs::GB18030.encode(gbk_text);
+        assert!(!had_err);
+        assert!(std::str::from_utf8(&gbk_bytes).is_err());
+        assert_eq!(decode_bytes_utf8_or_gbk(&gbk_bytes), gbk_text);
+
+        // 3. 超长 GBK 输出执行首尾截断时也不出现乱码
+        let long_gbk_text = format!("{}中间填充内容{}", "前段错误详情".repeat(8), "尾部堆栈定位".repeat(8));
+        let (long_gbk_bytes, _, _) = encoding_rs::GB18030.encode(&long_gbk_text);
+        let (formatted, truncated) = truncate_head_and_tail_bytes(&long_gbk_bytes, 24, 24);
+        assert!(truncated);
+        assert!(formatted.contains("前段错误"));
+        assert!(formatted.contains("堆栈定位"));
+        assert!(!formatted.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn remote_parent_dir_and_mkdir_command_handle_windows_posix_and_unicode() {
+        assert_eq!(
+            extract_remote_parent_dir(r"C:\cn_unicode_test\bin\app.exe", "windows").as_deref(),
+            Some("C:/cn_unicode_test/bin")
+        );
+        assert_eq!(
+            extract_remote_parent_dir("C:/中文目录/🚀/bin/", "windows").as_deref(),
+            Some("C:/中文目录/🚀/bin")
+        );
+        assert_eq!(extract_remote_parent_dir("C:/app.exe", "windows"), None);
+        assert_eq!(
+            extract_remote_parent_dir("/tmp/测试目录/report.md", "macos").as_deref(),
+            Some("/tmp/测试目录")
+        );
+        assert_eq!(extract_remote_parent_dir("/report.md", "linux"), None);
+        assert_eq!(extract_remote_parent_dir("relative.txt", "linux"), None);
+
+        let win_cmd = build_mkdir_command("C:/cn's test/目录", "windows").unwrap();
+        assert_eq!(
+            win_cmd,
+            "New-Item -ItemType Directory -Force -Path 'C:/cn''s test/目录' | Out-Null"
+        );
+        let posix_cmd = build_mkdir_command("/tmp/zack's dir/🚀", "macos").unwrap();
+        assert_eq!(posix_cmd, "mkdir -p -- '/tmp/zack'\\''s dir/🚀'");
     }
 }
