@@ -117,6 +117,13 @@ pub fn raw_hostname() -> String {
         if let Ok(val) = std::env::var(key) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
+                // 若环境变量已给出非占位主机名（Windows 常规命中 COMPUTERNAME），直接返回避免多余子进程。
+                let is_placeholder = sanitize_dns_label(trimmed)
+                    .as_deref()
+                    .is_some_and(is_placeholder_peer_name);
+                if !is_placeholder {
+                    return trimmed.to_string();
+                }
                 candidates.push(trimmed.to_string());
             }
         }
@@ -132,7 +139,13 @@ pub fn raw_hostname() -> String {
             candidates.push(computer);
         }
     }
-    if let Ok(output) = std::process::Command::new("hostname").output() {
+    let mut cmd = std::process::Command::new("hostname");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW，避免桌面端启动时闪烁黑色控制台窗口
+    }
+    if let Ok(output) = cmd.output() {
         if output.status.success() {
             let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
             if !text.is_empty() {

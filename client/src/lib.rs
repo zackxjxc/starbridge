@@ -484,8 +484,11 @@ impl ClientApp {
                     "检测到 Self.DNSName 与本地 identity.peer_name 不一致"
                 );
             }
+            let host_matches_peer = identity::sanitize_dns_label(&self_node.host_name)
+                .as_deref()
+                .is_some_and(|label| label.eq_ignore_ascii_case(&active_peer_name));
             if !self_node.host_name.trim().is_empty()
-                && !self_node.host_name.trim().eq_ignore_ascii_case(&active_peer_name)
+                && !host_matches_peer
                 && !identity::is_placeholder_peer_name(&active_peer_name)
             {
                 tracing::warn!(
