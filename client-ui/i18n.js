@@ -23,6 +23,7 @@
     '当前服务器未开放公开注册': 'Public registration is disabled on this server',
     '已组网': 'Connected',
     '正在连接…': 'Connecting…',
+  '已连接（组网中）': 'Connected (joining network…)',
     '异常重连中': 'Reconnecting',
     '未连接': 'Offline',
     '编辑本机信息': 'Edit this computer',

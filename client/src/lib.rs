@@ -160,7 +160,14 @@ struct AppInner {
     prepared_update: Option<updater::PreparedUpdate>,
     update_status: updater::UpdateStatusView,
     control_watchdog: ControlPlaneWatchdog,
+    /// 首次观察到 tailscaled 处于 `NoState` 的时间（秒），用于给其自动重连留出缓冲，避免误触发 `tailscale up`。
+    nostate_since: Option<u64>,
 }
+
+/// 进程启动后的“快速轮询窗口”，窗口内未组网完成时每秒检查一次状态。
+const FAST_POLL_WINDOW: Duration = Duration::from_secs(45);
+/// `NoState` 缓冲秒数：tailscaled 带着已保存登录态启动时会自行重连，期间不应重新 `up`。
+const NOSTATE_GRACE_SECS: u64 = 12;
 
 #[derive(Clone)]
 pub struct ClientApp {
@@ -173,6 +180,7 @@ pub struct ClientApp {
     wakeup: Arc<Notify>,
     shutting_down: Arc<AtomicBool>,
     tasks_started: Arc<AtomicBool>,
+    started_at_unix: u64,
 }
 
 #[derive(Debug)]
@@ -361,12 +369,14 @@ impl ClientApp {
                 prepared_update: None,
                 update_status: updater::UpdateStatusView::idle(),
                 control_watchdog: ControlPlaneWatchdog::default(),
+                nostate_since: None,
             })),
             supervisor: Arc::new(Mutex::new(supervisor)),
             sshd: Arc::new(Mutex::new(None)),
             wakeup: Arc::new(Notify::new()),
             shutting_down: Arc::new(AtomicBool::new(false)),
             tasks_started: Arc::new(AtomicBool::new(false)),
+            started_at_unix: starbridge_protocol::now_unix(),
         })
     }
 
@@ -388,14 +398,27 @@ impl ClientApp {
         let watchdog_app = self.clone();
         tokio::spawn(async move {
             let mut tick_count = 0u64;
+            let started = std::time::Instant::now();
             loop {
                 if watchdog_app.shutting_down.load(Ordering::Acquire) {
                     break;
                 }
                 watchdog_app.watchdog_step(tick_count).await;
                 tick_count = tick_count.wrapping_add(1);
+                // 启动初期尚未组网完成时加快轮询，尽快反映真实状态；稳定后恢复 4 秒一次。
+                let interval = {
+                    let guard = watchdog_app.inner.read().await;
+                    if guard.session.is_some()
+                        && guard.network_state != "connected"
+                        && started.elapsed() < FAST_POLL_WINDOW
+                    {
+                        Duration::from_secs(1)
+                    } else {
+                        Duration::from_secs(4)
+                    }
+                };
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(4)) => {}
+                    _ = tokio::time::sleep(interval) => {}
                     _ = watchdog_app.wakeup.notified() => {}
                 }
             }
@@ -421,23 +444,25 @@ impl ClientApp {
             return;
         };
 
-        if tick_count % 4 == 0 {
-            let detected =
-                detect_tun_fake_ip(&[session.server_url.as_str(), control_url.as_str()]).await;
-            self.inner.write().await.tun_fake_ip_detected = detected;
-        }
-
-        // Ensure initial DeviceProfile registration & periodic profile refresh from server.
-        if !already_bootstrapped {
-            let _ = self.call_bootstrap(&session, &peer_name, false).await;
-        } else if tick_count % 4 == 0 {
-            let _ = self.refresh_profiles_from_server(&session).await;
-        }
-
-        let runtime = {
+        // 服务器注册/DNS 检测与拉起 tailscaled 互不依赖，并行执行以缩短启动耗时。
+        let prepare_fut = async {
+            if tick_count % 20 == 0 {
+                let detected =
+                    detect_tun_fake_ip(&[session.server_url.as_str(), control_url.as_str()]).await;
+                self.inner.write().await.tun_fake_ip_detected = detected;
+            }
+            // Ensure initial DeviceProfile registration & periodic profile refresh from server.
+            if !already_bootstrapped {
+                let _ = self.call_bootstrap(&session, &peer_name, false).await;
+            } else if tick_count % 4 == 0 {
+                let _ = self.refresh_profiles_from_server(&session).await;
+            }
+        };
+        let runtime_fut = async {
             let mut sup = self.supervisor.lock().await;
             sup.ensure_running(&peer_name).await
         };
+        let (_, runtime) = tokio::join!(prepare_fut, runtime_fut);
         let runtime = match runtime {
             Ok(rt) => rt,
             Err(err) => {
@@ -518,8 +543,23 @@ impl ClientApp {
             }
         }
 
+        // `NoState` 多见于 tailscaled 带着已保存登录态刚启动、正在自行重连；先给缓冲期，避免打断重连。
+        let in_nostate_grace = {
+            let now = starbridge_protocol::now_unix();
+            let mut guard = self.inner.write().await;
+            if status.backend_state == "NoState" {
+                let since = *guard.nostate_since.get_or_insert(now);
+                now.saturating_sub(since) < NOSTATE_GRACE_SECS
+            } else {
+                guard.nostate_since = None;
+                false
+            }
+        };
+
         // Only request a one-time Pre-Auth Key on first login or when BackendState == NeedsLogin / NoState.
-        if matches!(status.backend_state.as_str(), "NeedsLogin" | "NoState" | "Stopped") {
+        if !in_nostate_grace
+            && matches!(status.backend_state.as_str(), "NeedsLogin" | "NoState" | "Stopped")
+        {
             {
                 let mut guard = self.inner.write().await;
                 if guard.session.is_some() {
@@ -606,6 +646,9 @@ impl ClientApp {
             if backend_running && self_online {
                 guard.network_state = "connected".into();
                 guard.last_error = None;
+            } else if backend_running && now.saturating_sub(self.started_at_unix) < 60 {
+                // 启动初期已连上本地 tailscaled、正在与控制服务器握手，属于正常组网中。
+                guard.network_state = "connecting".into();
             } else if backend_running {
                 guard.network_state = "reconnecting".into();
             } else {
@@ -1808,6 +1851,7 @@ mod tests {
             prepared_update: None,
             update_status: updater::UpdateStatusView::idle(),
             control_watchdog: ControlPlaneWatchdog::default(),
+            nostate_since: None,
         };
 
         apply_deleted_device_state(&mut inner, "zack-pc", HashMap::new());

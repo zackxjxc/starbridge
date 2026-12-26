@@ -122,7 +122,7 @@
   function networkBadge(state) {
     if (state === 'connected') return ['badge-good', t('已组网')];
     if (state === 'reconnecting') return ['badge-bad', t('异常重连中')];
-    if (state === 'connecting') return ['badge-warn', t('正在连接…')];
+    if (state === 'connecting') return ['badge-warn', t('已连接（组网中）')];
     return ['badge-warn', t('未连接')];
   }
 
