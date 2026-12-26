@@ -505,9 +505,6 @@ h1, h2, p { margin: 0; }
   flex-direction: column;
   gap: 8px;
 }
-.peer-card.active-session {
-  border-color: var(--active-border);
-}
 .peer-card.offline {
   background: var(--soft);
 }

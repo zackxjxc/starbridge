@@ -31,21 +31,32 @@
 
   let toastTimer = null;
   let lastSnapshotKey = '';
-  let lastStructuralKey = '';
+  let lastShellKey = '';
+  let lastPeersKey = '';
 
-  function snapshotStructuralKey(snap) {
-    if (!snap || !snap.update || snap.update.status !== 'downloading') {
+  function snapshotShellKey(snap) {
+    if (!snap || !snap.logged_in) {
       return JSON.stringify(snap);
     }
-    const normalized = Object.assign({}, snap, {
-      update: Object.assign({}, snap.update, {
-        progress: null,
-        downloaded_bytes: null,
-        total_bytes: null,
-        speed_bps: null,
-      }),
+    const upd = snap.update;
+    const updShell = upd
+      ? {
+          status: upd.status,
+          version: upd.version,
+          needs_elevation: upd.needs_elevation,
+          error: upd.error || null,
+        }
+      : null;
+    return JSON.stringify({
+      logged_in: snap.logged_in,
+      version: snap.version,
+      server_url: snap.server_url,
+      username: snap.username,
+      last_error: snap.last_error,
+      tun_fake_ip_detected: snap.tun_fake_ip_detected,
+      self_device: snap.self_device,
+      update: updShell,
     });
-    return JSON.stringify(normalized);
   }
 
   function patchDownloadButtonInPlace(upd) {
@@ -60,6 +71,31 @@
     if (labelEl) labelEl.textContent = label;
     const tipEl = document.getElementById('update-downloading-tooltip');
     if (tipEl) tipEl.textContent = tip;
+    return true;
+  }
+
+  function patchMainPageInPlace(snap) {
+    const listEl = document.getElementById('device-list');
+    const badgeEl = document.getElementById('network-badge');
+    if (!listEl || !badgeEl) return false;
+
+    const nextPeersKey = JSON.stringify(snap.peers || []);
+    if (nextPeersKey !== lastPeersKey) {
+      listEl.innerHTML = renderPeersListHtml(snap);
+      const pingBtn = document.getElementById('ping-peers-btn');
+      if (pingBtn) {
+        const hasOnlinePeers = (snap.peers || []).some((p) => p.online);
+        pingBtn.disabled = !hasOnlinePeers || ui.pinging;
+      }
+    }
+
+    const [badgeCls, badgeLabel] = networkBadge(snap.network_state);
+    badgeEl.className = `badge ${badgeCls}`;
+    badgeEl.textContent = badgeLabel;
+
+    if (snap.update && snap.update.status === 'downloading') {
+      if (!patchDownloadButtonInPlace(snap.update)) return false;
+    }
     return true;
   }
 
@@ -317,6 +353,52 @@
     return parts.join(' · ');
   }
 
+  function renderPeersListHtml(s) {
+    if (!s.peers || s.peers.length === 0) {
+      return `<div class="empty-state">${esc(t('暂无其他设备，在另一台电脑登录同一账号即可互连'))}</div>`;
+    }
+    return s.peers.map((peer) => {
+      const isEditing = ui.editingPeer === peer.peer_name;
+      const modeBadge = peerModeBadge(peer);
+      const presenceLabel = peer.online ? t('在线') : t('离线');
+      const noteTrimmed = (peer.note || '').trim();
+      const osLabel = osDisplay(peer.os, peer.os_version);
+      const osTitle = peer.client_version ? `StarBridge v${peer.client_version}` : osLabel;
+      const cardCls = [
+        'peer-card',
+        peer.online ? '' : 'offline',
+        peer.online && peer.active_session ? 'active-session' : '',
+      ].filter(Boolean).join(' ');
+      return `<article class="${cardCls}" data-peer-card="${esc(peer.peer_name)}">
+        <div class="peer-main">
+          <div class="peer-info">
+            <div class="peer-title-row">
+              <span class="dot ${peer.online ? 'online' : ''}" title="${esc(presenceLabel)}" aria-label="${esc(presenceLabel)}"></span>
+              <span class="peer-name">${esc(peer.display_name)}</span>
+              <span class="tag" title="${esc(osTitle)}">${esc(osLabel)}</span>
+              ${modeBadge ? `<span class="${modeBadge[0]}">${esc(modeBadge[1])}</span>` : ''}
+            </div>
+            ${noteTrimmed ? `<p class="peer-note">${esc(noteTrimmed)}</p>` : ''}
+          </div>
+        </div>
+        <div class="peer-actions-bar">
+          <div class="peer-meta">
+            <label class="toggle-label">
+              <input type="checkbox" data-action="toggle-direct" data-peer="${esc(peer.peer_name)}" ${peer.direct_only ? 'checked' : ''}>
+              <span>${esc(t('仅限直连'))}</span>
+            </label>
+          </div>
+          <div class="peer-buttons">
+            <button type="button" class="btn btn-sm" data-action="edit-peer" data-peer="${esc(peer.peer_name)}" aria-label="${esc(t('编辑'))}">&#9998; ${esc(t('编辑'))}</button>
+            <button type="button" class="btn btn-sm" data-action="copy-ssh" data-peer="${esc(peer.peer_name)}" aria-label="${esc(t('复制 SSH 命令'))}">${esc(t('复制 SSH 命令'))}</button>
+            <button type="button" class="btn btn-sm btn-primary" data-action="open-ssh" data-peer="${esc(peer.peer_name)}" ${peer.online ? '' : 'disabled'}>${esc(t('打开 SSH'))}</button>
+          </div>
+        </div>
+        ${isEditing ? renderInlineEditor(peer.peer_name, !peer.online) : ''}
+      </article>`;
+    }).join('');
+  }
+
   function renderMainPage() {
     const s = ui.state;
     const selfDev = s.self_device;
@@ -325,48 +407,7 @@
     const editingSelf = ui.editingPeer === selfDev.peer_name;
 
     const hasOnlinePeers = s.peers.some((p) => p.online);
-    const peersHtml = s.peers.length === 0
-      ? `<div class="empty-state">${esc(t('暂无其他设备，在另一台电脑登录同一账号即可互连'))}</div>`
-      : s.peers.map((peer) => {
-          const isEditing = ui.editingPeer === peer.peer_name;
-          const modeBadge = peerModeBadge(peer);
-          const presenceLabel = peer.online ? t('在线') : t('离线');
-          const noteTrimmed = (peer.note || '').trim();
-          const osLabel = osDisplay(peer.os, peer.os_version);
-          const osTitle = peer.client_version ? `StarBridge v${peer.client_version}` : osLabel;
-          const cardCls = [
-            'peer-card',
-            peer.online ? '' : 'offline',
-            peer.online && peer.active_session ? 'active-session' : '',
-          ].filter(Boolean).join(' ');
-          return `<article class="${cardCls}" data-peer-card="${esc(peer.peer_name)}">
-            <div class="peer-main">
-              <div class="peer-info">
-                <div class="peer-title-row">
-                  <span class="dot ${peer.online ? 'online' : ''}" title="${esc(presenceLabel)}" aria-label="${esc(presenceLabel)}"></span>
-                  <span class="peer-name">${esc(peer.display_name)}</span>
-                  <span class="tag" title="${esc(osTitle)}">${esc(osLabel)}</span>
-                  ${modeBadge ? `<span class="${modeBadge[0]}">${esc(modeBadge[1])}</span>` : ''}
-                </div>
-                ${noteTrimmed ? `<p class="peer-note">${esc(noteTrimmed)}</p>` : ''}
-              </div>
-            </div>
-            <div class="peer-actions-bar">
-              <div class="peer-meta">
-                <label class="toggle-label">
-                  <input type="checkbox" data-action="toggle-direct" data-peer="${esc(peer.peer_name)}" ${peer.direct_only ? 'checked' : ''}>
-                  <span>${esc(t('仅限直连'))}</span>
-                </label>
-              </div>
-              <div class="peer-buttons">
-                <button type="button" class="btn btn-sm" data-action="edit-peer" data-peer="${esc(peer.peer_name)}" aria-label="${esc(t('编辑'))}">&#9998; ${esc(t('编辑'))}</button>
-                <button type="button" class="btn btn-sm" data-action="copy-ssh" data-peer="${esc(peer.peer_name)}" aria-label="${esc(t('复制 SSH 命令'))}">${esc(t('复制 SSH 命令'))}</button>
-                <button type="button" class="btn btn-sm btn-primary" data-action="open-ssh" data-peer="${esc(peer.peer_name)}" ${peer.online ? '' : 'disabled'}>${esc(t('打开 SSH'))}</button>
-              </div>
-            </div>
-            ${isEditing ? renderInlineEditor(peer.peer_name, !peer.online) : ''}
-          </article>`;
-        }).join('');
+    const peersHtml = renderPeersListHtml(s);
 
     const curLocale = i18n.locale();
     const serverTip = s.server_url ? `${t('服务器地址')}: ${s.server_url}` : t('复制服务器地址');
@@ -421,7 +462,7 @@
           </div>
           <div class="self-actions">
             ${updateBtnHtml}
-            <button type="button" class="btn btn-sm" data-action="ping-peers" ${(!hasOnlinePeers || ui.pinging) ? 'disabled' : ''}>${esc(ui.pinging ? t('测速中…') : t('测速刷新'))}</button>
+            <button type="button" id="ping-peers-btn" class="btn btn-sm" data-action="ping-peers" ${(!hasOnlinePeers || ui.pinging) ? 'disabled' : ''}>${esc(ui.pinging ? t('测速中…') : t('测速刷新'))}</button>
             <div class="gear-wrap">
               <button type="button" class="btn btn-sm btn-settings ${ui.settingsOpen ? 'open' : ''}" data-action="toggle-settings" aria-haspopup="menu" aria-expanded="${ui.settingsOpen ? 'true' : 'false'}"><span>&#9881;</span><span>${esc(t('设置'))}</span></button>
               ${settingsMenuHtml}
@@ -432,9 +473,9 @@
       </section>
       ${s.tun_fake_ip_detected ? `<div id="fake-ip-notice" class="gentle-banner" role="status">${esc(t('检测到代理软件 TUN (Fake-IP) 劫持了服务器域名，建议在代理软件中将控制面与 Headscale 域名设为直连 (DIRECT / fake-ip-filter)'))}</div>` : ''}
       ${errText ? `<div class="alert" role="alert" style="margin:8px 14px 0"><span class="alert-text">${esc(errText)}</span><button type="button" class="alert-close" data-action="dismiss-error" title="${esc(t('关闭'))}" aria-label="${esc(t('关闭'))}">&times;</button></div>` : ''}
-      <section class="device-list">${peersHtml}</section>
+      <section id="device-list" class="device-list">${peersHtml}</section>
       <footer class="bottom-bar">
-        <span class="badge ${badgeCls}">${esc(badgeLabel)}</span>
+        <span id="network-badge" class="badge ${badgeCls}">${esc(badgeLabel)}</span>
         <div class="bottom-actions">
           <button type="button" class="btn btn-sm" data-action="copy-mcp">${esc(t('复制 MCP 配置'))}</button>
         </div>
@@ -477,7 +518,8 @@
   function applySnapshot(snap) {
     ui.state = snap;
     lastSnapshotKey = JSON.stringify(snap);
-    lastStructuralKey = snapshotStructuralKey(snap);
+    lastShellKey = snapshotShellKey(snap);
+    lastPeersKey = JSON.stringify((snap && snap.peers) || []);
     if (snap.version && !ui.version) ui.version = snap.version;
     if (!snap.logged_in) {
       if (!ui.authTouchedUrl && snap.server_url) ui.authDraft.server_url = snap.server_url;
@@ -849,12 +891,11 @@
       const snap = await callBackend('client_state');
       const nextKey = JSON.stringify(snap);
       if (nextKey === lastSnapshotKey) return;
-      const nextStructKey = snapshotStructuralKey(snap);
+      const nextShellKey = snapshotShellKey(snap);
       if (
-        nextStructKey === lastStructuralKey
-        && snap.update
-        && snap.update.status === 'downloading'
-        && patchDownloadButtonInPlace(snap.update)
+        nextShellKey === lastShellKey
+        && snap.logged_in
+        && patchMainPageInPlace(snap)
       ) {
         applySnapshot(snap);
         return;
