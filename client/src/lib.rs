@@ -241,6 +241,37 @@ struct TailscaleStateOwner {
 
 const TAILSCALE_OWNER_FILE: &str = "owner.json";
 
+/// 本机节点名与 `tailscaled` 自报信息同步决策（严格互斥，避免 `set --hostname` 与 `adopt_assigned_peer_name` 互相覆盖引发死循环）。
+#[derive(Debug, Eq, PartialEq)]
+enum SelfPeerSyncAction {
+    None,
+    AdoptAssigned(String),
+    SyncHostname(String),
+}
+
+fn decide_self_peer_sync(
+    local_peer: &str,
+    self_peer_name: &str,
+    self_host_name: &str,
+) -> SelfPeerSyncAction {
+    if !self_peer_name.is_empty()
+        && self_peer_name != local_peer
+        && !identity::is_placeholder_peer_name(self_peer_name)
+    {
+        return SelfPeerSyncAction::AdoptAssigned(self_peer_name.to_string());
+    }
+    let host_matches_peer = identity::sanitize_dns_label(self_host_name)
+        .as_deref()
+        .is_some_and(|label| label.eq_ignore_ascii_case(local_peer));
+    if !self_host_name.trim().is_empty()
+        && !host_matches_peer
+        && !identity::is_placeholder_peer_name(local_peer)
+    {
+        return SelfPeerSyncAction::SyncHostname(local_peer.to_string());
+    }
+    SelfPeerSyncAction::None
+}
+
 #[derive(Clone)]
 pub struct ClientApp {
     pub root: PathBuf,
@@ -653,37 +684,40 @@ impl ClientApp {
                     "检测到 Self.DNSName 与本地 identity.peer_name 不一致"
                 );
             }
-            let host_matches_peer = identity::sanitize_dns_label(&self_node.host_name)
-                .as_deref()
-                .is_some_and(|label| label.eq_ignore_ascii_case(&active_peer_name));
-            if !self_node.host_name.trim().is_empty()
-                && !host_matches_peer
-                && !identity::is_placeholder_peer_name(&active_peer_name)
-            {
-                tracing::warn!(
-                    local_peer = %active_peer_name,
-                    current_host_name = %self_node.host_name,
-                    "检测到 tailscaled HostName 与本地 peer_name 不一致，正在通过 set --hostname 同步"
-                );
-                if let Err(err) = tailscale::run_tailscale_set_hostname(
-                    &tailscale_bin,
-                    &runtime.socket_path,
-                    &active_peer_name,
-                )
-                .await
-                {
-                    tracing::warn!(%err, local_peer = %active_peer_name, "同步 tailscaled hostname 失败");
-                }
-            }
-            if !self_node.peer_name.is_empty()
-                && self_node.peer_name != active_peer_name
-                && !identity::is_placeholder_peer_name(&self_node.peer_name)
-            {
-                let old_peer = active_peer_name.clone();
-                let old_is_real_peer = status.peers.iter().any(|p| p.peer_name == old_peer);
-                active_peer_name = self_node.peer_name.clone();
-                self.adopt_assigned_peer_name(&session, &old_peer, &active_peer_name, old_is_real_peer)
+            match decide_self_peer_sync(
+                &active_peer_name,
+                &self_node.peer_name,
+                &self_node.host_name,
+            ) {
+                SelfPeerSyncAction::AdoptAssigned(assigned) => {
+                    let old_peer = active_peer_name.clone();
+                    let old_is_real_peer = status.peers.iter().any(|p| p.peer_name == old_peer);
+                    active_peer_name = assigned;
+                    self.adopt_assigned_peer_name(
+                        &session,
+                        &old_peer,
+                        &active_peer_name,
+                        old_is_real_peer,
+                    )
                     .await;
+                }
+                SelfPeerSyncAction::SyncHostname(target_host) => {
+                    tracing::warn!(
+                        local_peer = %target_host,
+                        current_host_name = %self_node.host_name,
+                        "检测到 tailscaled HostName 与本地 peer_name 不一致，正在通过 set --hostname 同步"
+                    );
+                    if let Err(err) = tailscale::run_tailscale_set_hostname(
+                        &tailscale_bin,
+                        &runtime.socket_path,
+                        &target_host,
+                    )
+                    .await
+                    {
+                        tracing::warn!(%err, local_peer = %target_host, "同步 tailscaled hostname 失败");
+                    }
+                }
+                SelfPeerSyncAction::None => {}
             }
         }
 
@@ -2368,5 +2402,29 @@ mod tests {
         assert_eq!(evaluate_idle_restart(true, false, since, 105, 5), (Some(100), true));
         // 中途来了新连接后计时归零
         assert_eq!(evaluate_idle_restart(true, true, since, 103, 5), (None, false));
+    }
+
+    #[test]
+    fn self_peer_sync_never_oscillates_between_adopt_and_set_hostname() {
+        // 典型回归场景：Headscale DNSName 为 bogon，回退解析出的 self_peer_name 为 zacks-macbook-pro，
+        // 本地 identity 为 mac。必须仅采纳 zacks-macbook-pro，绝不能同时把 tailscaled 改回 mac 引发 5 秒乒乓。
+        assert_eq!(
+            decide_self_peer_sync("mac", "zacks-macbook-pro", "zacks-macbook-pro"),
+            SelfPeerSyncAction::AdoptAssigned("zacks-macbook-pro".into())
+        );
+        // 采纳后下一轮两者已一致，不再触发任何写操作
+        assert_eq!(
+            decide_self_peer_sync("zacks-macbook-pro", "zacks-macbook-pro", "zacks-macbook-pro"),
+            SelfPeerSyncAction::None
+        );
+        // 仅当 peer_name 已一致（或占位）而 HostName 偏移时，才同步 set --hostname
+        assert_eq!(
+            decide_self_peer_sync("zacks-macbook-pro", "zacks-macbook-pro", "bogon"),
+            SelfPeerSyncAction::SyncHostname("zacks-macbook-pro".into())
+        );
+        assert_eq!(
+            decide_self_peer_sync("zacks-macbook-pro", "bogon", "bogon"),
+            SelfPeerSyncAction::SyncHostname("zacks-macbook-pro".into())
+        );
     }
 }
