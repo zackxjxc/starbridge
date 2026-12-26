@@ -96,6 +96,8 @@ pub struct ClientSnapshot {
     pub tun_fake_ip_detected: bool,
     pub self_device: SelfDeviceView,
     pub peers: Vec<PeerDeviceView>,
+    #[serde(default)]
+    pub inbound_active_sessions: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update: Option<updater::UpdateStatusView>,
 }
@@ -162,12 +164,34 @@ struct AppInner {
     control_watchdog: ControlPlaneWatchdog,
     /// 首次观察到 tailscaled 处于 `NoState` 的时间（秒），用于给其自动重连留出缓冲，避免误触发 `tailscale up`。
     nostate_since: Option<u64>,
+    /// 用户是否选择了“连接停止后自动重启升级”。
+    restart_when_idle: bool,
+    /// 连续观测到无活跃连接的起始时间戳（秒），用于 5 秒防抖。
+    idle_since_unix: Option<u64>,
 }
 
 /// 进程启动后的“快速轮询窗口”，窗口内未组网完成时每秒检查一次状态。
 const FAST_POLL_WINDOW: Duration = Duration::from_secs(45);
 /// `NoState` 缓冲秒数：tailscaled 带着已保存登录态启动时会自行重连，期间不应重新 `up`。
 const NOSTATE_GRACE_SECS: u64 = 12;
+/// 空闲自动重启防抖秒数：连续 5 秒无活跃连接才触发重启，避免连续远程命令间隙误断。
+const IDLE_RESTART_DEBOUNCE_SECS: u64 = 5;
+
+/// 纯状态推进函数：计算“等待空闲自动重启”的防抖计时与是否触发重启。
+fn evaluate_idle_restart(
+    scheduled: bool,
+    has_active: bool,
+    idle_since: Option<u64>,
+    now: u64,
+    debounce_secs: u64,
+) -> (Option<u64>, bool) {
+    if !scheduled || has_active {
+        return (None, false);
+    }
+    let since = idle_since.unwrap_or(now);
+    let ready = now.saturating_sub(since) >= debounce_secs;
+    (Some(since), ready)
+}
 
 #[derive(Clone)]
 pub struct ClientApp {
@@ -181,6 +205,7 @@ pub struct ClientApp {
     shutting_down: Arc<AtomicBool>,
     tasks_started: Arc<AtomicBool>,
     started_at_unix: u64,
+    exit_hook: Arc<std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
 }
 
 #[derive(Debug)]
@@ -370,6 +395,8 @@ impl ClientApp {
                 update_status: updater::UpdateStatusView::idle(),
                 control_watchdog: ControlPlaneWatchdog::default(),
                 nostate_since: None,
+                restart_when_idle: false,
+                idle_since_unix: None,
             })),
             supervisor: Arc::new(Mutex::new(supervisor)),
             sshd: Arc::new(Mutex::new(None)),
@@ -377,7 +404,35 @@ impl ClientApp {
             shutting_down: Arc::new(AtomicBool::new(false)),
             tasks_started: Arc::new(AtomicBool::new(false)),
             started_at_unix: starbridge_protocol::now_unix(),
+            exit_hook: Arc::new(std::sync::Mutex::new(None)),
         })
+    }
+
+    /// 供桌面壳注册进程退出回调，用于后台“连接停止后自动重启升级”拉起新版后优雅退出旧进程。
+    pub fn set_exit_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut guard) = self.exit_hook.lock() {
+            *guard = Some(hook);
+        }
+    }
+
+    fn trigger_exit_hook(&self) {
+        let hook = self.exit_hook.lock().ok().and_then(|g| g.clone());
+        if let Some(cb) = hook {
+            cb();
+        }
+    }
+
+    pub async fn inbound_active_sessions(&self) -> usize {
+        self.sshd
+            .lock()
+            .await
+            .as_ref()
+            .map_or(0, |s| s.active_sessions_count())
+    }
+
+    pub async fn has_active_connections(&self) -> bool {
+        !mcp::list_active_session_peers(&self.root).is_empty()
+            || self.inbound_active_sessions().await > 0
     }
 
     pub fn start_background_tasks(&self) {
@@ -393,6 +448,11 @@ impl ClientApp {
         let updater_app = self.clone();
         tokio::spawn(async move {
             updater_app.background_update_loop().await;
+        });
+
+        let idle_restart_app = self.clone();
+        tokio::spawn(async move {
+            idle_restart_app.background_idle_restart_loop().await;
         });
 
         let watchdog_app = self.clone();
@@ -662,8 +722,8 @@ impl ClientApp {
         };
 
         if should_check_heal {
-            // 若当前有活跃 SSH 会话则暂缓重启，避免打断正在执行的远程任务。
-            if !mcp::list_active_session_peers(&self.root).is_empty() {
+            // 若当前有活跃出站/入站 SSH 会话则暂缓重启，避免打断正在执行的远程任务。
+            if self.has_active_connections().await {
                 tracing::debug!("检测到 tailscaled 控制面失联，但存在活跃 SSH 会话，暂缓自动自愈重启");
                 return;
             }
@@ -1014,6 +1074,7 @@ impl ClientApp {
                 .then_with(|| a.display_name.cmp(&b.display_name))
         });
 
+        let inbound_active_sessions = self.inbound_active_sessions().await;
         ClientSnapshot {
             version: env!("CARGO_PKG_VERSION").to_string(),
             logged_in: guard.session.is_some(),
@@ -1030,6 +1091,7 @@ impl ClientApp {
             tun_fake_ip_detected: guard.tun_fake_ip_detected,
             self_device,
             peers,
+            inbound_active_sessions,
             update: if guard.update_status.status == "idle" {
                 None
             } else {
@@ -1110,6 +1172,7 @@ impl ClientApp {
                                         downloaded_bytes: Some(prog.downloaded_bytes),
                                         total_bytes: prog.total_bytes,
                                         speed_bps: prog.speed_bps,
+                                        scheduled_on_idle: false,
                                         error: None,
                                     };
                                 }
@@ -1146,6 +1209,79 @@ impl ClientApp {
             }
             tokio::time::sleep(check_interval).await;
         }
+    }
+
+    /// 后台监听“连接停止后自动重启升级”排队状态（即使窗口关闭最小化到托盘也会生效）。
+    async fn background_idle_restart_loop(&self) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if self.shutting_down.load(Ordering::Acquire) {
+                return;
+            }
+            let scheduled = self.inner.read().await.restart_when_idle;
+            if !scheduled {
+                continue;
+            }
+            let has_active = self.has_active_connections().await;
+            let now = starbridge_protocol::now_unix();
+            let should_trigger = {
+                let mut guard = self.inner.write().await;
+                let (next_since, ready) = evaluate_idle_restart(
+                    guard.restart_when_idle,
+                    has_active,
+                    guard.idle_since_unix,
+                    now,
+                    IDLE_RESTART_DEBOUNCE_SECS,
+                );
+                guard.idle_since_unix = next_since;
+                if ready {
+                    guard.restart_when_idle = false;
+                    guard.update_status.scheduled_on_idle = false;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_trigger {
+                tracing::info!("所有活跃连接已结束满 5 秒，自动执行排队中的升级重启");
+                match self.apply_prepared_update().await {
+                    Ok(()) => {
+                        self.trigger_exit_hook();
+                        return;
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err.message, "空闲自动重启升级失败");
+                        let mut guard = self.inner.write().await;
+                        guard.last_error = Some(err.message);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 预约“所有活跃连接停止后自动重启升级”。
+    pub async fn schedule_update_on_idle(&self) -> Result<ClientSnapshot, ClientError> {
+        {
+            let mut guard = self.inner.write().await;
+            if guard.prepared_update.is_none() {
+                return Err(ClientError::bad_request("当前没有待应用的更新版本"));
+            }
+            guard.restart_when_idle = true;
+            guard.idle_since_unix = None;
+            guard.update_status.scheduled_on_idle = true;
+        }
+        Ok(self.snapshot().await)
+    }
+
+    /// 取消“连接停止后自动重启升级”预约。
+    pub async fn cancel_scheduled_update(&self) -> Result<ClientSnapshot, ClientError> {
+        {
+            let mut guard = self.inner.write().await;
+            guard.restart_when_idle = false;
+            guard.idle_since_unix = None;
+            guard.update_status.scheduled_on_idle = false;
+        }
+        Ok(self.snapshot().await)
     }
 
     /// 用户主动点击顶部升级按钮时触发：
@@ -1673,6 +1809,18 @@ impl ClientApp {
                 }),
             )
             .route(
+                "/api/update/schedule-idle",
+                post(|State(app): State<ClientApp>| async move {
+                    app.schedule_update_on_idle().await.map(Json)
+                }),
+            )
+            .route(
+                "/api/update/cancel-idle",
+                post(|State(app): State<ClientApp>| async move {
+                    app.cancel_scheduled_update().await.map(Json)
+                }),
+            )
+            .route(
                 "/api/mcp-config",
                 get(|State(app): State<ClientApp>| async move { app.mcp_config().map(Json) }),
             )
@@ -1851,6 +1999,8 @@ mod tests {
             update_status: updater::UpdateStatusView::idle(),
             control_watchdog: ControlPlaneWatchdog::default(),
             nostate_since: None,
+            restart_when_idle: false,
+            idle_since_unix: None,
         };
 
         apply_deleted_device_state(&mut inner, "zack-pc", HashMap::new());
@@ -1892,5 +2042,23 @@ mod tests {
         // 恢复在线后重置离线计时
         assert!(!wd.evaluate(1380, true, true));
         assert!(!wd.evaluate(1390, true, false));
+    }
+
+    #[test]
+    fn idle_restart_debounces_and_resets_when_connection_resumes() {
+        // 未预约时不触发
+        assert_eq!(evaluate_idle_restart(false, false, None, 100, 5), (None, false));
+        // 有活跃连接时清空空闲计时
+        assert_eq!(evaluate_idle_restart(true, true, Some(98), 100, 5), (None, false));
+        // 刚空闲：记录起始时间，未满 5 秒不触发
+        let (since, ready) = evaluate_idle_restart(true, false, None, 100, 5);
+        assert_eq!(since, Some(100));
+        assert!(!ready);
+        // 4 秒后仍不触发
+        assert_eq!(evaluate_idle_restart(true, false, since, 104, 5), (Some(100), false));
+        // 满 5 秒触发
+        assert_eq!(evaluate_idle_restart(true, false, since, 105, 5), (Some(100), true));
+        // 中途来了新连接后计时归零
+        assert_eq!(evaluate_idle_restart(true, true, since, 103, 5), (None, false));
     }
 }

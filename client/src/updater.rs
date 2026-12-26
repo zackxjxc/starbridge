@@ -36,6 +36,8 @@ pub struct UpdateStatusView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed_bps: Option<u64>,
     #[serde(default)]
+    pub scheduled_on_idle: bool,
+    #[serde(default)]
     pub error: Option<String>,
 }
 
@@ -61,6 +63,7 @@ impl UpdateStatusView {
             downloaded_bytes: None,
             total_bytes: None,
             speed_bps: None,
+            scheduled_on_idle: false,
             error: None,
         }
     }
@@ -91,6 +94,7 @@ impl PreparedUpdate {
             downloaded_bytes: None,
             total_bytes: None,
             speed_bps: None,
+            scheduled_on_idle: false,
             error: None,
         }
     }

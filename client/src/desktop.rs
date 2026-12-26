@@ -357,7 +357,22 @@ async fn client_apply_update(
     Ok(())
 }
 
+#[tauri::command]
+async fn client_schedule_update_on_idle(
+    app: tauri::State<'_, ClientApp>,
+) -> Result<ClientSnapshot, String> {
+    app.schedule_update_on_idle().await.map_err(|e| e.message)
+}
+
+#[tauri::command]
+async fn client_cancel_scheduled_update(
+    app: tauri::State<'_, ClientApp>,
+) -> Result<ClientSnapshot, String> {
+    app.cancel_scheduled_update().await.map_err(|e| e.message)
+}
+
 pub fn run(app: ClientApp, root: PathBuf, minimized: bool) -> anyhow::Result<()> {
+    let app_for_exit_hook = app.clone();
     let desktop = tauri::Builder::default()
         .manage(app)
         .manage(DesktopLifecycle::default())
@@ -385,8 +400,15 @@ pub fn run(app: ClientApp, root: PathBuf, minimized: bool) -> anyhow::Result<()>
             client_mcp_config,
             client_open_logs_dir,
             client_apply_update,
+            client_schedule_update_on_idle,
+            client_cancel_scheduled_update,
         ])
         .build(tauri::generate_context!())?;
+
+    let exit_handle = desktop.handle().clone();
+    app_for_exit_hook.set_exit_hook(std::sync::Arc::new(move || {
+        request_exit(&exit_handle);
+    }));
 
     let tray_available = if cfg!(target_os = "linux") {
         false

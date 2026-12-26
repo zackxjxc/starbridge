@@ -29,7 +29,10 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicUsize, Ordering as AtomicOrdering},
+    },
     time::{Duration, UNIX_EPOCH},
 };
 use tokio::{
@@ -123,6 +126,7 @@ pub async fn remove_keys(root: &Path) {
 pub struct EmbeddedSshd {
     listen_addr: SocketAddr,
     authorized_keys: Arc<RwLock<HashSet<String>>>,
+    active_sessions: Arc<AtomicUsize>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
@@ -147,12 +151,15 @@ impl EmbeddedSshd {
         config.keys.push(host_key);
         let config = Arc::new(config);
         let authorized_keys = Arc::new(RwLock::new(initial_keys));
+        let active_sessions = Arc::new(AtomicUsize::new(0));
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
 
         let keys_ref = authorized_keys.clone();
+        let sessions_ref = active_sessions.clone();
         tokio::spawn(async move {
             let mut server = StarBridgeSshServer {
                 authorized_keys: keys_ref,
+                active_sessions: sessions_ref,
             };
             tokio::select! {
                 _ = &mut shutdown_rx => {}
@@ -168,12 +175,18 @@ impl EmbeddedSshd {
         Ok(Self {
             listen_addr,
             authorized_keys,
+            active_sessions,
             shutdown_tx: Some(shutdown_tx),
         })
     }
 
     pub fn listen_addr(&self) -> SocketAddr {
         self.listen_addr
+    }
+
+    /// 返回当前正在连接到本机内置 SSHD 的活跃入站会话数。
+    pub fn active_sessions_count(&self) -> usize {
+        self.active_sessions.load(AtomicOrdering::Acquire)
     }
 
     pub async fn update_authorized_keys(&self, keys: HashSet<String>) {
@@ -196,14 +209,17 @@ impl Drop for EmbeddedSshd {
 #[derive(Clone)]
 struct StarBridgeSshServer {
     authorized_keys: Arc<RwLock<HashSet<String>>>,
+    active_sessions: Arc<AtomicUsize>,
 }
 
 impl server::Server for StarBridgeSshServer {
     type Handler = SshSessionHandler;
 
     fn new_client(&mut self, _peer_addr: Option<SocketAddr>) -> Self::Handler {
+        self.active_sessions.fetch_add(1, AtomicOrdering::AcqRel);
         SshSessionHandler {
             authorized_keys: self.authorized_keys.clone(),
+            active_sessions: self.active_sessions.clone(),
             channels: HashMap::new(),
             sftp_channels: HashSet::new(),
             pty_specs: HashMap::new(),
@@ -220,11 +236,18 @@ struct PtySession {
 
 struct SshSessionHandler {
     authorized_keys: Arc<RwLock<HashSet<String>>>,
+    active_sessions: Arc<AtomicUsize>,
     channels: HashMap<ChannelId, Channel<Msg>>,
     sftp_channels: HashSet<ChannelId>,
     pty_specs: HashMap<ChannelId, (String, PtySize)>,
     ptys: HashMap<ChannelId, PtySession>,
     exec_stdin: HashMap<ChannelId, tokio::process::ChildStdin>,
+}
+
+impl Drop for SshSessionHandler {
+    fn drop(&mut self) {
+        self.active_sessions.fetch_sub(1, AtomicOrdering::AcqRel);
+    }
 }
 
 fn default_home_dir() -> PathBuf {

@@ -23,6 +23,7 @@
     busy: false,
     pinging: false,
     updating: false,
+    updateConfirm: null,
     editingPeer: null,
     editDraft: { display_name: '', note: '', ssh_user: '', direct_only: false },
     menuOpen: false,
@@ -44,6 +45,7 @@
           status: upd.status,
           version: upd.version,
           needs_elevation: upd.needs_elevation,
+          scheduled_on_idle: Boolean(upd.scheduled_on_idle),
           error: upd.error || null,
         }
       : null;
@@ -127,6 +129,8 @@
       client_mcp_config: ['GET', '/api/mcp-config'],
       client_open_logs_dir: ['POST', '/api/logs/open', {}],
       client_apply_update: ['POST', '/api/update/apply', {}],
+      client_schedule_update_on_idle: ['POST', '/api/update/schedule-idle', {}],
+      client_cancel_scheduled_update: ['POST', '/api/update/cancel-idle', {}],
     };
     if (command === 'client_get_autostart') return false;
     if (command === 'client_set_autostart') return Boolean(payload && payload.enabled);
@@ -447,10 +451,40 @@
       const tip = formatDownloadTooltip(upd);
       updateBtnHtml = `<span class="btn-updating-wrap"><button type="button" id="update-downloading-btn" class="btn btn-sm btn-updating" disabled style="--dl-progress:${pct}%"><span class="btn-updating-label">${esc(t('更新包下载中'))}</span></button><span id="update-downloading-tooltip" class="dl-tooltip" role="tooltip">${esc(tip)}</span></span>`;
     } else if (upd && (upd.status === 'ready_to_restart' || upd.status === 'needs_elevation')) {
-      const updateBtnTitle = upd.needs_elevation
-        ? t('点击授权管理员权限并升级到新版本')
-        : t('新版本已在后台就绪，点击重启生效');
-      updateBtnHtml = `<button type="button" class="btn btn-sm btn-update" data-action="apply-update" ${ui.updating ? 'disabled' : ''} title="${esc(updateBtnTitle)}">${esc(ui.updating ? t('升级中…') : t('升级 v{0}', upd.version))}</button>`;
+      if (upd.scheduled_on_idle) {
+        updateBtnHtml = `<button type="button" class="btn btn-sm btn-update-scheduled" data-action="cancel-scheduled-update" title="${esc(t('连接停止 5 秒后将自动重启升级，点击可取消'))}">${esc(t('等待空闲重启…'))}</button>`;
+      } else {
+        const updateBtnTitle = upd.needs_elevation
+          ? t('点击授权管理员权限并升级到新版本')
+          : t('新版本已在后台就绪，点击重启生效');
+        updateBtnHtml = `<button type="button" class="btn btn-sm btn-update" data-action="apply-update" ${ui.updating ? 'disabled' : ''} title="${esc(updateBtnTitle)}">${esc(ui.updating ? t('升级中…') : t('升级 v{0}', upd.version))}</button>`;
+      }
+    }
+
+    let updateModalHtml = '';
+    if (ui.updateConfirm) {
+      const { activeNames, inboundCount } = ui.updateConfirm;
+      const details = [];
+      if (activeNames.length > 0) {
+        details.push(t('正在连接设备：{0}', activeNames.join('、')));
+      }
+      if (inboundCount > 0) {
+        details.push(t('当前有 {0} 个入站 SSH 连接', inboundCount));
+      }
+      const desc = details.length > 0
+        ? t('{0}。立即重启升级会中断当前会话，是否继续？', details.join('；'))
+        : t('当前有活跃连接，立即重启升级会中断当前会话，是否继续？');
+      updateModalHtml = `<div class="modal-backdrop" data-action="close-update-modal">
+        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="update-modal-title">
+          <h3 id="update-modal-title" class="modal-title">${esc(t('当前有活跃连接'))}</h3>
+          <p class="modal-desc">${esc(desc)}</p>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-sm" data-action="close-update-modal">${esc(t('取消'))}</button>
+            <button type="button" class="btn btn-sm btn-danger" data-action="confirm-update-now" ${ui.updating ? 'disabled' : ''}>${esc(t('立即重启'))}</button>
+            <button type="button" class="btn btn-sm btn-update" data-action="confirm-update-idle" ${ui.updating ? 'disabled' : ''}>${esc(t('连接停止后自动重启'))}</button>
+          </div>
+        </div>
+      </div>`;
     }
 
     return `<main class="main-page">
@@ -479,6 +513,7 @@
           <button type="button" class="btn btn-sm" data-action="copy-mcp">${esc(t('复制 MCP 配置'))}</button>
         </div>
       </footer>
+      ${updateModalHtml}
     </main>`;
   }
 
@@ -703,16 +738,51 @@
       render();
     } else if (action === 'apply-update') {
       if (ui.updating) return;
-      ui.updating = true;
-      ui.errorSource = '';
-      render();
+      let latestSnap = ui.state;
       try {
-        await callBackend('client_apply_update');
+        latestSnap = await callBackend('client_state');
+        applySnapshot(latestSnap);
+      } catch {
+        // Ignore transient state fetch error and fall back to cached snapshot
+      }
+      const activeNames = ((latestSnap && latestSnap.peers) || [])
+        .filter((p) => p.online && p.active_session)
+        .map((p) => p.display_name || p.peer_name);
+      const inboundCount = Number((latestSnap && latestSnap.inbound_active_sessions) || 0);
+      if (activeNames.length > 0 || inboundCount > 0) {
+        ui.updateConfirm = { activeNames, inboundCount };
+        render();
+        return;
+      }
+      await performApplyUpdateNow();
+    } else if (action === 'close-update-modal') {
+      if (actionEl.classList.contains('modal-backdrop') && event.target !== actionEl) return;
+      ui.updateConfirm = null;
+      render();
+    } else if (action === 'confirm-update-now') {
+      ui.updateConfirm = null;
+      await performApplyUpdateNow();
+    } else if (action === 'confirm-update-idle') {
+      ui.updateConfirm = null;
+      ui.errorSource = '';
+      try {
+        const snap = await callBackend('client_schedule_update_on_idle');
+        applySnapshot(snap);
+        showToast(t('已预约：连接停止后将自动重启升级'));
       } catch (err) {
         ui.errorSource = i18n.source(err.message);
-        ui.updating = false;
-        render();
       }
+      render();
+    } else if (action === 'cancel-scheduled-update') {
+      ui.errorSource = '';
+      try {
+        const snap = await callBackend('client_cancel_scheduled_update');
+        applySnapshot(snap);
+        showToast(t('已取消自动重启升级'));
+      } catch (err) {
+        ui.errorSource = i18n.source(err.message);
+      }
+      render();
     } else if (action === 'delete-peer') {
       const peerName = actionEl.dataset.peer;
       let shouldRefreshAfterDelete = false;
@@ -883,8 +953,22 @@
     }
   });
 
+  async function performApplyUpdateNow() {
+    if (ui.updating) return;
+    ui.updating = true;
+    ui.errorSource = '';
+    render();
+    try {
+      await callBackend('client_apply_update');
+    } catch (err) {
+      ui.errorSource = i18n.source(err.message);
+      ui.updating = false;
+      render();
+    }
+  }
+
   async function refreshState() {
-    if (ui.busy || ui.editingPeer || isEditingInput()) return;
+    if (ui.busy || ui.editingPeer || ui.updateConfirm || isEditingInput()) return;
     if (ui.state && !ui.state.logged_in) return;
     try {
       const snap = await callBackend('client_state');
