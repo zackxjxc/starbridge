@@ -64,11 +64,8 @@
     if (!btn) return false;
     const hasPct = typeof upd.progress === 'number' && Number.isFinite(upd.progress);
     const pct = hasPct ? Math.max(0, Math.min(100, Math.round(upd.progress))) : 0;
-    const label = hasPct ? t('下载中 {0}%', pct) : t('升级包下载中');
     const tip = formatDownloadTooltip(upd);
     btn.style.setProperty('--dl-progress', `${pct}%`);
-    const labelEl = btn.querySelector('.btn-updating-label');
-    if (labelEl) labelEl.textContent = label;
     const tipEl = document.getElementById('update-downloading-tooltip');
     if (tipEl) tipEl.textContent = tip;
     return true;
@@ -189,7 +186,7 @@
   function networkBadge(state) {
     if (state === 'connected') return ['badge-good', t('已组网')];
     if (state === 'reconnecting') return ['badge-bad', t('异常重连中')];
-    if (state === 'connecting') return ['badge-warn', t('已连接（组网中）')];
+    if (state === 'connecting') return ['badge-warn', t('已连接(组网中...)')];
     return ['badge-warn', t('未连接')];
   }
 
@@ -343,6 +340,9 @@
 
   function formatDownloadTooltip(upd) {
     const parts = [t('正在后台下载 v{0} 更新包', upd.version)];
+    if (typeof upd.progress === 'number' && Number.isFinite(upd.progress)) {
+      parts.push(`${Math.max(0, Math.min(100, Math.round(upd.progress)))}%`);
+    }
     if (typeof upd.downloaded_bytes === 'number' && typeof upd.total_bytes === 'number' && upd.total_bytes > 0) {
       parts.push(`${formatSizeMB(upd.downloaded_bytes)} / ${formatSizeMB(upd.total_bytes)}`);
     } else if (typeof upd.downloaded_bytes === 'number' && upd.downloaded_bytes > 0) {
@@ -444,9 +444,8 @@
     if (upd && upd.status === 'downloading') {
       const hasPct = typeof upd.progress === 'number' && Number.isFinite(upd.progress);
       const pct = hasPct ? Math.max(0, Math.min(100, Math.round(upd.progress))) : 0;
-      const label = hasPct ? t('下载中 {0}%', pct) : t('升级包下载中');
       const tip = formatDownloadTooltip(upd);
-      updateBtnHtml = `<span class="btn-updating-wrap"><button type="button" id="update-downloading-btn" class="btn btn-sm btn-updating" disabled style="--dl-progress:${pct}%"><span class="btn-updating-label">${esc(label)}</span></button><span id="update-downloading-tooltip" class="dl-tooltip" role="tooltip">${esc(tip)}</span></span>`;
+      updateBtnHtml = `<span class="btn-updating-wrap"><button type="button" id="update-downloading-btn" class="btn btn-sm btn-updating" disabled style="--dl-progress:${pct}%"><span class="btn-updating-label">${esc(t('更新包下载中'))}</span></button><span id="update-downloading-tooltip" class="dl-tooltip" role="tooltip">${esc(tip)}</span></span>`;
     } else if (upd && (upd.status === 'ready_to_restart' || upd.status === 'needs_elevation')) {
       const updateBtnTitle = upd.needs_elevation
         ? t('点击授权管理员权限并升级到新版本')
@@ -942,7 +941,10 @@
       if (document.visibilityState === 'hidden') return;
       pollTicks += 1;
       const isDownloading = Boolean(ui.state && ui.state.update && ui.state.update.status === 'downloading');
-      if (isDownloading || pollTicks % 3 === 0) {
+      const isJoining = Boolean(
+        ui.state && ui.state.logged_in && ui.state.network_state !== 'connected'
+      );
+      if (isDownloading || isJoining || pollTicks % 3 === 0) {
         refreshState();
       }
     }, 1000);

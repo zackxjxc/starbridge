@@ -631,6 +631,7 @@ impl ClientApp {
             .self_node
             .as_ref()
             .is_some_and(|n| n.online);
+        let has_online_peer = status.peers.iter().any(|p| p.online);
         let now = starbridge_protocol::now_unix();
         let should_check_heal = {
             let mut guard = self.inner.write().await;
@@ -643,7 +644,7 @@ impl ClientApp {
                     guard.ping_probes.remove(&peer.peer_name);
                 }
             }
-            if backend_running && self_online {
+            if backend_running && (self_online || has_online_peer) {
                 guard.network_state = "connected".into();
                 guard.last_error = None;
             } else if backend_running && now.saturating_sub(self.started_at_unix) < 60 {
@@ -1049,10 +1050,12 @@ impl ClientApp {
         let initial_delay_secs = std::env::var("STARBRIDGE_UPDATE_INITIAL_DELAY_SECS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(20);
+            .unwrap_or(0);
         let check_interval = Duration::from_secs(4 * 3600);
 
-        tokio::time::sleep(Duration::from_secs(initial_delay_secs)).await;
+        if initial_delay_secs > 0 {
+            tokio::time::sleep(Duration::from_secs(initial_delay_secs)).await;
+        }
         loop {
             if self.shutting_down.load(Ordering::Acquire) {
                 return;
