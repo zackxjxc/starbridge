@@ -1524,6 +1524,14 @@ impl ClientApp {
             .clone()
             .ok_or_else(|| ClientError::bad_request("当前没有待应用的更新版本"))?;
         let current_exe = std::env::current_exe().map_err(ClientError::internal)?;
+        tracing::info!(
+            pid = std::process::id(),
+            current_version = env!("CARGO_PKG_VERSION"),
+            target_version = %prepared.version,
+            install_dir = %prepared.install_dir.display(),
+            needs_elevation = prepared.needs_elevation,
+            "开始执行客户端升级重启"
+        );
 
         if prepared.needs_elevation {
             let staging = prepared
@@ -1537,14 +1545,45 @@ impl ClientApp {
             })
             .await
             .map_err(ClientError::internal)?
-            .map_err(|err| ClientError::bad_request(err.to_string()))?;
+            .map_err(|err| {
+                tracing::warn!(
+                    target_version = %prepared.version,
+                    error = %err,
+                    "管理员提权替换更新文件失败"
+                );
+                ClientError::bad_request(err.to_string())
+            })?;
+            tracing::info!(
+                target_version = %prepared.version,
+                install_dir = %prepared.install_dir.display(),
+                "管理员提权替换更新文件完成"
+            );
             if let Some(cleanup_dir) = &prepared.cleanup_dir {
                 let _ = tokio::fs::remove_dir_all(cleanup_dir).await;
             }
         }
 
-        updater::relaunch_updated_app(&current_exe, &prepared.install_dir)
-            .map_err(|err| ClientError::internal(format!("启动新版客户端失败: {err}")))?;
+        let exe_for_relaunch = current_exe.clone();
+        let install_for_relaunch = prepared.install_dir.clone();
+        let relaunch_res = tokio::task::spawn_blocking(move || {
+            updater::relaunch_updated_app(&exe_for_relaunch, &install_for_relaunch)
+        })
+        .await
+        .map_err(ClientError::internal)?;
+        if let Err(err) = relaunch_res {
+            tracing::warn!(
+                target_version = %prepared.version,
+                install_dir = %prepared.install_dir.display(),
+                error = %err,
+                "启动新版客户端失败，保持当前旧进程继续运行"
+            );
+            return Err(ClientError::internal(format!("启动新版客户端失败: {err}")));
+        }
+        tracing::info!(
+            target_version = %prepared.version,
+            install_dir = %prepared.install_dir.display(),
+            "新版客户端已触发启动，即将优雅退出旧进程"
+        );
         Ok(())
     }
 

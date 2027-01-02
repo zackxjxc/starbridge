@@ -51,10 +51,27 @@ fn run() -> anyhow::Result<()> {
         starbridge_client::updater::apply_staged_update(from, to)?;
         return Ok(());
     }
+    // 提前初始化多进程安全日志，确保 --wait-pid 等待超时或单实例锁冲突等早期失败也能落盘排查（不影响 instance.lock 语义）。
+    if let Ok(log_root) = data_directory::resolve_root(args.data_dir.clone()) {
+        starbridge_client::logging::init_client_logging(&log_root);
+    }
     if let Some(prev_pid) = args.wait_pid {
+        info!(
+            pid = std::process::id(),
+            wait_pid = prev_pid,
+            version = env!("CARGO_PKG_VERSION"),
+            "新版客户端启动，等待旧进程退出释放数据目录锁"
+        );
+        let started = std::time::Instant::now();
         starbridge_client::updater::wait_for_process_exit(
             prev_pid,
             std::time::Duration::from_secs(15),
+        );
+        info!(
+            pid = std::process::id(),
+            wait_pid = prev_pid,
+            waited_ms = started.elapsed().as_millis(),
+            "旧进程退出等待结束，继续获取数据目录锁"
         );
     }
     let headless = args.headless || !cfg!(feature = "desktop");
@@ -62,9 +79,20 @@ fn run() -> anyhow::Result<()> {
         Some(p) => Some(std::path::absolute(p)?),
         None => None,
     };
-    let instance = data_directory::prepare(args.data_dir)?;
+    let instance = match data_directory::prepare(args.data_dir) {
+        Ok(inst) => inst,
+        Err(err) => {
+            tracing::error!(
+                pid = std::process::id(),
+                wait_pid = ?args.wait_pid,
+                version = env!("CARGO_PKG_VERSION"),
+                error = %err,
+                "客户端早期启动失败：无法获取数据目录单实例锁"
+            );
+            return Err(err);
+        }
+    };
     let root = instance.root.clone();
-    starbridge_client::logging::init_client_logging(&root);
     let runtime = tokio::runtime::Runtime::new()?;
     let app = runtime.block_on(ClientApp::load_with_explicit_dir(root.clone(), explicit_dir))?;
     let _guard = runtime.enter();

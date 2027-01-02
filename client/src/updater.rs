@@ -957,34 +957,97 @@ pub fn wait_for_process_exit(pid: u32, max_wait: std::time::Duration) {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn is_macos_app_bundle(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+}
+
+/// 通过 macOS `/usr/bin/open -n <app> --args --wait-pid <pid>` 同步提交启动请求并校验退出状态。
+/// 不使用 `-W`，`open` 将新版交给 LaunchServices / launchd 作为独立 GUI job 后即刻返回，
+/// 避免旧进程（LaunchAgent 默认 `AbandonProcessGroup = false`）先退出时连带 `SIGKILL` 杀掉 `open`。
+#[cfg(any(target_os = "macos", test))]
+fn launch_macos_app_via_open(
+    open_bin: &Path,
+    install_dir: &Path,
+    wait_pid: &str,
+) -> anyhow::Result<()> {
+    let output = std::process::Command::new(open_bin)
+        .args([
+            "-n",
+            &install_dir.to_string_lossy(),
+            "--args",
+            "--wait-pid",
+            wait_pid,
+        ])
+        .output()
+        .map_err(|err| anyhow::anyhow!("执行 {} 启动新版失败: {err}", open_bin.display()))?;
+    if !output.status.success() {
+        let code = output
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "signal".to_string());
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        tracing::warn!(
+            open_bin = %open_bin.display(),
+            install_dir = %install_dir.display(),
+            wait_pid = %wait_pid,
+            exit_code = %code,
+            stderr = %stderr,
+            "macOS open 启动新版应用失败"
+        );
+        if stderr.is_empty() {
+            anyhow::bail!("open 命令退出异常 (exit={code})");
+        }
+        anyhow::bail!("open 命令退出异常 (exit={code}): {stderr}");
+    }
+    tracing::info!(
+        open_bin = %open_bin.display(),
+        install_dir = %install_dir.display(),
+        wait_pid = %wait_pid,
+        "已通过 macOS open 同步提交新版客户端启动请求"
+    );
+    Ok(())
+}
+
+fn spawn_relaunch_direct(current_exe: &Path, wait_pid: &str) -> anyhow::Result<()> {
+    let mut cmd = std::process::Command::new(current_exe);
+    cmd.args(["--wait-pid", wait_pid]);
+    #[cfg(unix)]
+    {
+        // 脱离旧进程组，避免 LaunchAgent / 服务管理器回收旧进程组时连带强杀新版进程。
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    cmd.spawn()
+        .map_err(|err| anyhow::anyhow!("拉起新版可执行文件 {} 失败: {err}", current_exe.display()))?;
+    tracing::info!(
+        exe = %current_exe.display(),
+        wait_pid = %wait_pid,
+        "已拉起新版客户端进程"
+    );
+    Ok(())
+}
+
 /// 以当前普通用户权限拉起新版客户端，并传入当前 PID 让新版等待旧进程释放数据目录锁。
 pub fn relaunch_updated_app(current_exe: &Path, install_dir: &Path) -> anyhow::Result<()> {
     let my_pid = std::process::id().to_string();
+    tracing::info!(
+        pid = %my_pid,
+        exe = %current_exe.display(),
+        install_dir = %install_dir.display(),
+        "准备拉起新版客户端"
+    );
     #[cfg(target_os = "macos")]
     {
-        let _ = current_exe;
-        if install_dir
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
-        {
-            std::process::Command::new("open")
-                .args([
-                    "-n",
-                    &install_dir.to_string_lossy(),
-                    "--args",
-                    "--wait-pid",
-                    &my_pid,
-                ])
-                .spawn()?;
-            return Ok(());
+        if is_macos_app_bundle(install_dir) {
+            return launch_macos_app_via_open(Path::new("/usr/bin/open"), install_dir, &my_pid);
         }
     }
     let _ = install_dir;
-    std::process::Command::new(current_exe)
-        .args(["--wait-pid", &my_pid])
-        .spawn()?;
-    Ok(())
+    spawn_relaunch_direct(current_exe, &my_pid)
 }
 
 #[cfg(windows)]
@@ -1783,5 +1846,83 @@ mod tests {
         let cnf = build_local_codesign_openssl_config(MACOS_LOCAL_SIGN_CERT_NAME);
         assert!(cnf.contains("CN = StarBridge Local Sign"));
         assert!(cnf.contains("extendedKeyUsage = critical,codeSigning"));
+    }
+
+    #[test]
+    fn macos_open_relaunch_waits_for_completion_and_surfaces_stderr_on_failure() {
+        assert!(is_macos_app_bundle(Path::new("/Applications/StarBridge.app")));
+        assert!(is_macos_app_bundle(Path::new("/Applications/StarBridge.APP")));
+        assert!(!is_macos_app_bundle(Path::new("/usr/local/bin/starbridge")));
+
+        let temp = std::env::temp_dir().join(format!("starbridge-relaunch-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp).unwrap();
+        let args_log = temp.join("open_args.txt");
+        let fake_app = temp.join("StarBridge.app");
+        fs::create_dir_all(&fake_app).unwrap();
+
+        #[cfg(windows)]
+        let (ok_script, fail_script, noop_script) = {
+            let ok_path = temp.join("fake-open-ok.cmd");
+            let fail_path = temp.join("fake-open-fail.cmd");
+            let noop_path = temp.join("fake-relaunch-noop.cmd");
+            fs::write(
+                &ok_path,
+                format!("@echo off\r\necho %* > \"{}\"\r\nexit /b 0\r\n", args_log.display()),
+            )
+            .unwrap();
+            fs::write(
+                &fail_path,
+                "@echo off\r\necho LSOpenURLsWithRole failed 1>&2\r\nexit /b 42\r\n",
+            )
+            .unwrap();
+            fs::write(&noop_path, "@echo off\r\nexit /b 0\r\n").unwrap();
+            (ok_path, fail_path, noop_path)
+        };
+
+        #[cfg(unix)]
+        let (ok_script, fail_script, noop_script) = {
+            use std::os::unix::fs::PermissionsExt;
+            let ok_path = temp.join("fake-open-ok.sh");
+            let fail_path = temp.join("fake-open-fail.sh");
+            let noop_path = temp.join("fake-relaunch-noop.sh");
+            fs::write(
+                &ok_path,
+                format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nexit 0\n", args_log.display()),
+            )
+            .unwrap();
+            fs::write(
+                &fail_path,
+                "#!/bin/sh\necho 'LSOpenURLsWithRole failed' >&2\nexit 42\n",
+            )
+            .unwrap();
+            fs::write(&noop_path, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&ok_path, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&fail_path, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&noop_path, fs::Permissions::from_mode(0o755)).unwrap();
+            (ok_path, fail_path, noop_path)
+        };
+
+        // 1) 成功路径：同步等待 open 结束并传递完整 -n <app> --args --wait-pid <pid>
+        launch_macos_app_via_open(&ok_script, &fake_app, "98765").unwrap();
+        let recorded = fs::read_to_string(&args_log).unwrap();
+        assert!(recorded.contains("-n"), "recorded args: {recorded}");
+        assert!(recorded.contains("StarBridge.app"), "recorded args: {recorded}");
+        assert!(recorded.contains("--args"), "recorded args: {recorded}");
+        assert!(recorded.contains("--wait-pid"), "recorded args: {recorded}");
+        assert!(recorded.contains("98765"), "recorded args: {recorded}");
+
+        // 2) 失败路径：非 0 退出必须返回明确错误并包含退出码与 stderr
+        let err = launch_macos_app_via_open(&fail_script, &fake_app, "98765").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("42"), "error should include exit code: {msg}");
+        assert!(
+            msg.contains("LSOpenURLsWithRole failed"),
+            "error should include stderr: {msg}"
+        );
+
+        // 3) 非 .app 兜底路径：直接 spawn 不阻塞并返回 Ok
+        spawn_relaunch_direct(&noop_script, "98765").unwrap();
+
+        let _ = fs::remove_dir_all(temp);
     }
 }
